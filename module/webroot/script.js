@@ -80,7 +80,7 @@ if (typeof document !== 'undefined') (() => {
     calcRule:'编辑规则', none:'无', turnOn:'开启服务', turnOff:'关闭服务', setGlobal:'切换全局档', foreground_unknown:'无法确认前台应用', event_stream_lost:'事件流中断，正在重连', apply_failed:'触控命令失败或超时',
     power_unknown:'无法确认屏幕状态', rust_unavailable:'此安装包或设备不支持 Rust 监听', rust_start_failed:'Rust 监听无法启动，正在重试', rust_failed:'Rust 监听失败，已降级为 Shell 监听', rust_binary_missing:'Rust 监听文件缺失，已降级为 Shell 监听', rust_abi_unsupported:'设备架构不支持 Rust 监听，已降级为 Shell 监听', rust_elf_invalid:'Rust 监听文件损坏，已降级为 Shell 监听', worker_exited:'工作进程已退出，正在重试',
     restart:'重试启动', resyncSent:'已请求重新检测', restore_failed:'停用时未能恢复全局档', compatibility:'兼容档', readOnly:'读取配置失败，请刷新重试', preview:'浏览器预览',
-    rust_fallback:'Rust 监听不可用，当前由 Shell 监听接管。点击“重新检测”重试 Rust。', restarted:'已重启服务',
+    rust_fallback:'Rust 监听不可用，当前由 Shell 监听接管。点击“重新检测”重试 Rust。', restarted:'已重启服务', rustFirst:'Rust 优先', shellFirst:'Shell 优先',
   };
   const en = {
     overview:'Overview', rules:'Rules', diagnostics:'Diagnostics', preferences:'Preferences', theme:'Theme', language:'Language', system:'System', light:'Light', dark:'Dark', done:'Done', nav:'Main navigation',
@@ -94,7 +94,7 @@ if (typeof document !== 'undefined') (() => {
     calcRule:'Edit rules', none:'None', turnOn:'Enable service', turnOff:'Disable service', setGlobal:'Set global rate', foreground_unknown:'Foreground app could not be confirmed', event_stream_lost:'Event stream interrupted. Reconnecting.', apply_failed:'Touch command failed or timed out',
     power_unknown:'Screen state could not be confirmed', rust_unavailable:'Rust is unavailable on this build or device', rust_start_failed:'Rust listener could not start. Retrying.', rust_failed:'Rust listener failed. Using the Shell listener.', rust_binary_missing:'Rust listener is missing. Using the Shell listener.', rust_abi_unsupported:'This device cannot run the Rust listener. Using the Shell listener.', rust_elf_invalid:'Rust listener is damaged. Using the Shell listener.', worker_exited:'Worker stopped. Retrying.',
     restart:'Retry start', resyncSent:'Detection requested', restore_failed:'Could not restore the global setting on stop', compatibility:'Compatibility rate', readOnly:'Could not read profile. Refresh to retry.', preview:'Browser preview',
-    rust_fallback:'The Rust listener is unavailable; the Shell listener is handling events. Use Detect again to retry Rust.', restarted:'Service restarted',
+    rust_fallback:'The Rust listener is unavailable; the Shell listener is handling events. Use Detect again to retry Rust.', restarted:'Service restarted', rustFirst:'Prefer Rust', shellFirst:'Prefer Shell',
   };
 
   const readPref = (key, fallback) => {
@@ -412,6 +412,7 @@ if (typeof document !== 'undefined') (() => {
     $('fallback-enabled').checked = profile.fallback;
     $('fallback-items').value = profile.watch;
     $('poll-interval').value = profile.interval;
+    $('backend').value = profile.backend;
     renderRules();
     renderShortcuts();
     updateDirty();
@@ -435,6 +436,8 @@ if (typeof document !== 'undefined') (() => {
     if (fallback) $('fallback-note').textContent = t('rust_fallback');
     $('restart').hidden = !(status.enabled === '1' && ['stopped', 'starting', 'degraded'].includes(state));
     $('restart').disabled = busy || status.enabled !== '1';
+    // Without a usable native listener the preference cannot be honoured.
+    $('backend').disabled = busy || status.experimental !== '1';
     const rows = [
       ['state', t(state)], ['backend', status.backend || status.preferred_backend || '—'],
       ['release', t('official')],
@@ -823,6 +826,11 @@ if (typeof document !== 'undefined') (() => {
     bindDraft('fallback-enabled', 'fallback', 'checked');
     bindDraft('fallback-items', 'watch');
     bindDraft('poll-interval', 'interval');
+    $('backend').addEventListener('change', () => {
+      if (!profile) return;
+      profile.backend = $('backend').value;
+      updateDirty();
+    });
     $('search').oninput = renderRules;
     $('save').onclick = save;
     $('discard').onclick = discard;

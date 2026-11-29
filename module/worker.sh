@@ -108,6 +108,31 @@ record_listener() {
     printf '%s %s\n' "$$" "$(proc_start "$$")" > "$SESSION/listener"
 }
 
+# Retire the listener and reap its wrapper so a backend switch does not leave a
+# zombie behind. The direct kill covers a wrapper that has not recorded its
+# identity yet, and keeps the wait bounded.
+stop_listener() {
+    local tick=0
+    retire_listener
+    if [ -n "${listener_pid:-}" ]; then
+        if proc_start "$listener_pid" >/dev/null; then
+            kill -TERM "$listener_pid" 2>/dev/null || true
+            while [ "$tick" -lt 10 ] && proc_start "$listener_pid" >/dev/null; do
+                sleep 0.1
+                tick=$((tick + 1))
+            done
+            if proc_start "$listener_pid" >/dev/null; then
+                kill -KILL "$listener_pid" 2>/dev/null || true
+            fi
+        fi
+        wait "$listener_pid" 2>/dev/null || true
+    fi
+    listener_pid=
+    listening=0
+    stream_ready=0
+    reader_announced=0
+}
+
 listener_main() {
     record_listener
     if [ "${LISTENER_IMPL:-shell}" = rust ]; then
@@ -398,24 +423,51 @@ owner_session_state() {
     fi
 }
 
-try_rust_again() {
-    [ "$fallback" = 1 ] || return 0
-    if [ "$(rust_verify)" != ok ]; then
+switch_to_rust() {
+    local reason
+    if [ "$backend" = rust ] && [ "$fallback" = 0 ]; then return 0; fi
+    reason=$(rust_verify)
+    if [ "$reason" != ok ]; then
+        fallback=1
+        backend_error=rust_$reason
         rust_retry_at=$((SECONDS + 1800))
+        if [ "$backend" != shell ]; then
+            backend=shell
+            stop_listener
+            start_listener shell
+        fi
+        worker_publish
         return 1
     fi
     fallback=0
-    backend=rust
     backend_error=
-    listening=0
-    stream_ready=0
-    reader_announced=0
+    rust_retry_at=0
     rust_failures=0
     rust_down_since=0
-    rust_retry_at=0
-    retire_listener
+    backend=rust
+    stop_listener
     start_listener rust
     worker_publish
+}
+
+# Applies the saved listener preference. A profile save is enough to switch:
+# both listeners ship in the same package, so no reinstall is involved.
+apply_backend_preference() {
+    if [ "$preferred" = shell ]; then
+        fallback=0
+        rust_retry_at=0
+        rust_failures=0
+        rust_down_since=0
+        backend_error=
+        if [ "$backend" != shell ]; then
+            backend=shell
+            stop_listener
+            start_listener shell
+        fi
+        worker_publish
+        return 0
+    fi
+    switch_to_rust
 }
 
 worker_main() {
@@ -444,19 +496,28 @@ worker_main() {
             return 1
         fi
     fi
-    preferred=$(module_edition)
+    preferred=$(configured_backend)
     backend=$preferred
     if [ "$backend" = rust ]; then
         rust_reason=$(rust_verify)
-        if [ "$rust_reason" != ok ]; then
-            # Keep the event source alive instead of retrying a listener that
-            # cannot load: Rust is an optimisation, the Shell path is the floor.
-            backend=shell
-            fallback=1
-            backend_error=rust_$rust_reason
-            rust_retry_at=$((SECONDS + 1800))
-            log_message "error=backend_fallback reason=$rust_reason"
-        fi
+        case "$rust_reason" in
+            ok) ;;
+            binary_missing)
+                # A shell-only development build has no native listener at all;
+                # that is a property of the package, not a runtime failure.
+                backend=shell
+                log_message "error=backend_unavailable reason=binary_missing"
+                ;;
+            *)
+                # Keep the event source alive instead of retrying a listener
+                # that cannot load: Rust is an optimisation, Shell is the floor.
+                backend=shell
+                fallback=1
+                backend_error=rust_$rust_reason
+                rust_retry_at=$((SECONDS + 1800))
+                log_message "error=backend_fallback reason=$rust_reason"
+                ;;
+        esac
     fi
     exec 3<> "$SESSION/inbox"
     trap 'on_worker_signal' HUP INT TERM
@@ -501,7 +562,7 @@ worker_main() {
             next_supervisor=$((SECONDS + 5))
         fi
         if [ "$fallback" = 1 ] && [ "$rust_retry_at" -gt 0 ] && [ "$SECONDS" -ge "$rust_retry_at" ]; then
-            try_rust_again
+            switch_to_rust
         fi
         if [ "$listening" = 1 ] && [ "$next_probe" -le "$SECONDS" ]; then
             if ! proc_start "$listener_pid" >/dev/null; then
@@ -605,17 +666,15 @@ worker_main() {
             @stop) enabled || break ;;
             @reload)
                 if ! load_profile; then error=config_invalid; worker_publish; continue; fi
-                if [ "$preferred" != "$configured_backend" ]; then
-                    finish_worker
-                    return 75
-                fi
+                preferred=$configured_backend
+                apply_backend_preference
                 error=
                 if [ "$screen" = asleep ]; then set_screen asleep; else sync_screen force; fi
                 ;;
             @resync)
                 next_probe=$SECONDS
                 # "Detect again" is also the manual escape from a Rust fallback.
-                [ "$fallback" = 0 ] || try_rust_again
+                [ "$fallback" = 0 ] || switch_to_rust
                 sync_screen force
                 ;;
             @ready)

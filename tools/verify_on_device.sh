@@ -8,8 +8,8 @@ export COLOROS_RUNTIME_DIR="$BASE/runtime" COLOROS_SHELL=/system/bin/sh
 export TOUCH_FIXTURE_DIR="$BASE" PATH="$BASE/mock:$PATH"
 # The harness decides which binary to test; release builds still accept arm64 only.
 if [ -f module/bin/touch-listener ]; then
-    printf 'edition=rust\n' > module/edition.conf
-    export COLOROS_NATIVE_ABI_OK=1
+    printf 'edition=universal\n' > module/edition.conf
+    export COLOROS_NATIVE_ABI_OK=1 COLOROS_DEFAULT_BACKEND=rust
 else
     printf 'edition=shell\n' > module/edition.conf
 fi

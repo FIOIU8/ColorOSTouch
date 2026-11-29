@@ -35,7 +35,7 @@ jobs:
           export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_NDK_LATEST_HOME}"
           bash tools/build_native.sh
 
-      - name: Build and verify both installable ZIPs
+      - name: Build and verify the installable ZIP
         id: package
         run: bash tools/package_module.sh "$GITHUB_SHA" --rust native/target/aarch64-linux-android/release/touch-listener
 
@@ -44,8 +44,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.package.outputs.tag }}
-          SHELL_ASSET: ${{ steps.package.outputs.shell_asset }}
-          RUST_ASSET: ${{ steps.package.outputs.rust_asset }}
+          ASSET: ${{ steps.package.outputs.asset }}
         run: |
           releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
             --jq ".[] | select(.tag_name == \"$TAG\") | .id")
@@ -69,11 +68,11 @@ jobs:
           notes=$(printf '%s\n\n%s\n\n%s\n\n%s\n\n<pre>\n%s\n</pre>' \
             '**正式版**：模块会调用厂商触控 HAL 指令并修改系统运行状态，升级前请先备份当前可用版本。' \
             '作者：FIOIU8' \
-            "Install \`$(basename "$SHELL_ASSET")\` for the Shell backend, or \`$(basename "$RUST_ASSET")\` for the Rust backend (arm64-v8a only). The two packages are independent; install only one." \
+            "Install \`$(basename "$ASSET")\`. One package contains both listeners: choose Rust first or Shell first in the WebUI advanced settings (Rust requires arm64-v8a and falls back to Shell automatically)." \
             '## Git commits' "$commits")
-          release_url=$(gh release create "$TAG" "$SHELL_ASSET" "$RUST_ASSET" \
+          release_url=$(gh release create "$TAG" "$ASSET" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
             --title "ColorOS Touch $TAG（正式版）" \
             --notes "$notes")
-          printf 'Draft release: %s\n\nShell: `%s`\nRust: `%s`\n\n### Git commits\n\n<pre>\n%s\n</pre>\n' \
-            "$release_url" "$(basename "$SHELL_ASSET")" "$(basename "$RUST_ASSET")" "$commits" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Draft release: %s\n\nPackage: `%s`\n\n### Git commits\n\n<pre>\n%s\n</pre>\n' \
+            "$release_url" "$(basename "$ASSET")" "$commits" >> "$GITHUB_STEP_SUMMARY"

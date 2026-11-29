@@ -89,7 +89,7 @@ def main():
     parser.add_argument("--worktree", action="store_true")
     parser.add_argument("--output", type=Path, help="Override the output directory")
     parser.add_argument("--rust", type=Path, metavar="ANDROID_ARM64_ELF",
-                        help="also build the Rust edition from this arm64 binary")
+                        help="build the merged package with this arm64 listener")
     args = parser.parse_args()
     items = dict(payload_from("--worktree" if args.worktree else args.ref))
     items = {name: content.replace(b"\r\n", b"\n") for name, content in items.items()}
@@ -99,11 +99,19 @@ def main():
         parser.error("module.prop needs a version and positive versionCode")
     version = version[1]
     shell_items = {**items, "edition.conf": b"edition=shell\n"}
-    assets = [(f"ColorOSTouch-v{version}-shell.zip", shell_items)]
     if args.rust:
         native = verify_arm64(args.rust)
-        rust_items = {**shell_items, "bin/touch-listener": native, "edition.conf": b"edition=rust\n"}
-        assets.append((f"ColorOSTouch-v{version}-rust-arm64.zip", rust_items))
+        # One installable package: the Shell path works everywhere, and the
+        # native listener is selected at runtime from the saved preference.
+        merged = {
+            **shell_items,
+            "bin/touch-listener": native,
+            "edition.conf": b"edition=universal\n",
+        }
+        assets = [(f"ColorOSTouch-v{version}.zip", merged)]
+    else:
+        # Development build without the native listener; not a release asset.
+        assets = [(f"ColorOSTouch-v{version}-shell.zip", shell_items)]
     output_dir = args.output or args.dist
     output_dir.mkdir(parents=True, exist_ok=True)
     created = []
@@ -114,9 +122,7 @@ def main():
         print(destination)
     if output := os.environ.get("GITHUB_OUTPUT"):
         with open(output, "a", encoding="utf-8", newline="\n") as stream:
-            print(f"tag=v{version}\nshell_asset={created[0]}", file=stream)
-            if len(created) == 2:
-                print(f"rust_asset={created[1]}", file=stream)
+            print(f"tag=v{version}\nasset={created[0]}", file=stream)
 
 
 if __name__ == "__main__":

@@ -100,6 +100,20 @@ module_description() {
     KSU_MODULE=ColorOSTouch limited "$ksud" module config set --temp override.description \
         "ColorOS Touch · $1" >/dev/null 2>&1 || true
 }
+# The listener preference lives in the profile so the WebUI can change it without
+# reinstalling. Read only the header, and never fork just for a status line.
+config_backend() {
+    local line= count=0
+    if [ -f "$CONFIG" ]; then
+        while IFS= read -r line && [ "$count" -lt 2 ]; do
+            count=$((count + 1))
+            case "$line" in
+                backend=*) printf '%s\n' "${line#backend=}"; return ;;
+            esac
+        done < "$CONFIG"
+    fi
+    printf 'shell\n'
+}
 log_message() {
     # Bound the root-only event log. No per-heartbeat logging.
     if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -ge 131072 ]; then
@@ -175,7 +189,7 @@ show_status() {
         if read_owner; then printf 'stopping=1\n'; elif [ -f "$RUN/stop.status" ]; then cat "$RUN/stop.status"; fi
         return 0
     fi
-    preferred=$(module_edition)
+    preferred=$(config_backend)
     printf 'preferred_backend=%s\n' "$preferred"
     if ! read_owner; then
         printf 'state=stopped\n'

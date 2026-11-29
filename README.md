@@ -16,16 +16,18 @@
 >
 > 本项目与 OPPO / ColorOS 官方无关。
 
-## 两个安装包
+## 安装包与监听后端
 
-从 [Releases](https://github.com/FIOIU8/ColorOSTouch/releases) 下载并**只安装其中一个**：
+[Releases](https://github.com/FIOIU8/ColorOSTouch/releases) 只提供一个安装包 `ColorOSTouch-vX.Y.Z.zip`，其中同时包含两套事件监听：
 
-| 安装包 | 后端 | 说明 |
+| 监听后端 | 适用 | 说明 |
 | --- | --- | --- |
-| `ColorOSTouch-vX.Y.Z-shell.zip` | Shell | 不含 Rust 二进制，固定使用 Shell 事件监听，建议日常使用。 |
-| `ColorOSTouch-vX.Y.Z-rust-arm64.zip` | Rust | 包含 Rust 监听器，固定使用 Rust 后端，仅支持 `arm64-v8a`。 |
+| Shell | 全部设备 | 通过 `logcat` 读取事件，不运行 native 代码。 |
+| Rust | `arm64-v8a` | 由 native 监听器读取和合并事件，CPU 更低；不可用时自动降级 Shell。 |
 
-两个包各自包含完整的模块文件和配置逻辑，不需要叠加安装，也不要在升级时混装。Rust 版启动失败时先按退避重试；若监听器无法加载或在 1 分钟内连续失败 3 次，会临时降级为 Shell 监听，诊断页显示横幅，点「重新检测」可重试 Rust。降级不跨重启保留。
+在 WebUI 的「高级设置 → 监听后端」选择 **Rust 优先** 或 **Shell 优先**。选择保存在配置里，切换不需要重装或重启服务；升级时保留原选择，新安装默认 Shell 优先。
+
+Rust 优先时，若监听器无法加载，或在 1 分钟内连续失败 3 次，会临时降级为 Shell 监听：诊断页显示横幅，点「重新检测」可重试 Rust，30 分钟后也会自动再试。降级不跨重启保留。
 
 ## 功能
 
@@ -39,7 +41,7 @@
 
 - ColorOS 13+ / Android 13+。
 - 已 root，并安装 KernelSU 或 Magisk；建议使用支持 WebUI 的管理器。
-- Rust 版仅支持 `arm64-v8a`；其他设备请使用 Shell 版。
+- Rust 监听仅支持 `arm64-v8a`；其他设备自动使用 Shell 监听，无需更换安装包。
 
 ## 安装
 
@@ -50,7 +52,7 @@
 
 ### 升级
 
-直接在管理器中安装同版本类型的新 ZIP，开关、规则、映射和应用名称会保留。旧观察器模式会自动迁移为名单轮询。从 Shell 版换到 Rust 版（或反向）前，建议先备份配置；安装另一种版本时应先卸载旧包再安装，避免两个包混装。
+直接在管理器中覆盖安装新 ZIP，开关、规则、映射、应用名称和监听后端选择都会保留。旧观察器模式会自动迁移为名单轮询。从旧的双包版本升级时无需先卸载，安装包会接管为一个合并包。
 
 从 1.0.1 升级到 2.0.0 时，安装器会迁移配置，并把旧的 `ColorOSDynamic` 模块标记为停用和移除；重启后只保留 `ColorOSTouch` 模块，请勿再操作旧模块。旧的运行时目录 `/data/adb/ColorOSDynamic` 不再使用，确认升级正常后可手动删除。
 
@@ -66,9 +68,9 @@
 
 ## 监听与息屏
 
-Shell 版和 Rust 版使用相同的规则和硬件命令。事件明确时直接更新前台，焦点不明时查询系统。明确的应用切换会在至少 500 毫秒后追加一次权威确认；连续的焦点/冲突事件合并为有限次查询，避免应用启动阶段反复调用 `dumpsys`。亮屏期间每 60 秒校准一次，名单应用可配置更短间隔。确认息屏后回到全局档并暂停前台查询。若本次事件连接已确认亮屏和息屏事件，息屏期间不再查询前台，但 worker 每 5 秒检查监听器身份；无法确认事件覆盖的设备会继续低频检查电源状态。
+两种监听后端使用相同的规则和硬件命令。事件明确时直接更新前台，焦点不明时查询系统。明确的应用切换会在至少 500 毫秒后追加一次权威确认；连续的焦点/冲突事件合并为有限次查询，避免应用启动阶段反复调用 `dumpsys`。亮屏期间每 60 秒校准一次，名单应用可配置更短间隔。确认息屏后回到全局档并暂停前台查询。若本次事件连接已确认亮屏和息屏事件，息屏期间不再查询前台，但 worker 每 5 秒检查监听器身份；无法确认事件覆盖的设备会继续低频检查电源状态。
 
-服务只在状态变化时发布状态，没有周期心跳。Shell 负责配置、状态、规则和 HAL 调用。Shell 版通过 `logcat` 监听事件；Rust 版由 Rust 监听器读取、识别和合并事件，监听器不可用时按上文降级为 Shell 事件源并在诊断页标注。WebUI 的定时刷新只在可见的概览页工作，日志按需读取。
+服务只在状态变化时发布状态，没有周期心跳。Shell 负责配置、状态、规则和 HAL 调用。Shell 监听通过 `logcat` 读取事件；Rust 监听由 native 读取、识别和合并事件，监听器不可用时按上文降级为 Shell 事件源并在诊断页标注。WebUI 的定时刷新只在可见的概览页工作，日志按需读取。
 
 ## 自愈与降级
 
@@ -87,7 +89,7 @@ cargo test --locked --manifest-path native/Cargo.toml
 bash tools/package_module.sh --worktree
 ```
 
-打包脚本默认使用 Python 3；Windows 上会自动回退到 `python`，也可以用 `COLOROS_PYTHON` 指定解释器。默认以 `HEAD` 的模块内容打包，`--worktree` 读取本地改动。只传 `--worktree` 时生成 Shell 版；同时提供 Rust 二进制时生成 Shell 版和 Rust 版两个独立 ZIP：
+打包脚本默认使用 Python 3；Windows 上会自动回退到 `python`，也可以用 `COLOROS_PYTHON` 指定解释器。默认以 `HEAD` 的模块内容打包，`--worktree` 读取本地改动。只传 `--worktree` 时生成不含 native 监听器的开发包；同时提供 Rust 二进制时生成发布用的合并包：
 
 ```sh
 rustup target add aarch64-linux-android
@@ -109,7 +111,7 @@ npm i playwright
 node tools/test_webui.js
 ```
 
-在 Android 模拟器中运行 `tools/verify_on_device.sh` 时，把脚本、`tools/event_fixtures.tsv` 和仓库 `module/` 目录的内容分别推到新建的 `/data/local/tmp/coloros-verify.*` 目录与该目录下的 `module/`。脚本根据 `module/bin/touch-listener` 是否存在写入 `module/edition.conf`，测试 Shell 或 Rust 版本；发布 ZIP 仍只接受 arm64 Android ELF。`tools/measure_listener.sh` 用同一套隔离环境输出 Shell/Rust 的相对 CPU、唤醒和调用次数，模拟器数据只用于判断方向。
+在 Android 模拟器中运行 `tools/verify_on_device.sh` 时，把脚本、`tools/event_fixtures.tsv` 和仓库 `module/` 目录的内容分别推到新建的 `/data/local/tmp/coloros-verify.*` 目录与该目录下的 `module/`。脚本根据 `module/bin/touch-listener` 是否存在写入 `module/edition.conf` 与默认后端，测试两种监听；发布 ZIP 仍只接受 arm64 Android ELF。`tools/measure_listener.sh` 用同一套隔离环境输出 Shell/Rust 的相对 CPU、唤醒和调用次数，模拟器数据只用于判断方向。
 
 ```sh
 # 设备端隔离度量（Rust 测试二进制需先放入 module/bin/）
@@ -120,22 +122,20 @@ adb shell "cd /data/local/tmp/coloros-measure.XXXX && /system/bin/sh measure_lis
 
 1. 更新 `module/module.prop` 中的 `version` 与 `versionCode`。
 2. 在 Actions 手动运行 **Draft module release**。
-3. 检查工作流生成的两个 ZIP：
-   - `ColorOSTouch-vX.Y.Z-shell.zip`
-   - `ColorOSTouch-vX.Y.Z-rust-arm64.zip`
+3. 检查工作流生成的 `ColorOSTouch-vX.Y.Z.zip`（合并包）
 4. 发布草稿。
 
 工作流会先运行脚本语法检查、Node 测试和 cargo fmt/clippy/test，再构建 arm64 Rust 监听器并创建草稿 Release。
 
 ## 真机功耗与兼容性验收
 
-在同一台 ColorOS 手机上对比模块关闭、Shell 版和 Rust 版。先让各组使用同一触控档位以衡量监听成本，再启用正常规则，验证真实使用时的触控和整机耗电。分别记录亮屏静置、定时切换应用和息屏静置三组场景。测试时拔掉充电线，保持亮度、刷新率、网络和交互脚本一致，交错重复各组。
+在同一台 ColorOS 手机上对比模块关闭、Shell 监听和 Rust 监听。先让各组使用同一触控档位以衡量监听成本，再启用正常规则，验证真实使用时的触控和整机耗电。分别记录亮屏静置、定时切换应用和息屏静置三组场景。测试时拔掉充电线，保持亮度、刷新率、网络和交互脚本一致，交错重复各组。
 
-用 Perfetto 记录模块进程及其子进程的 CPU 时间、调度唤醒和进程启动。核对 `dumpsys` 次数、HAL 调用和前台切换时延。电量使用设备可读的电量计或功耗轨。另测分屏、悬浮窗、锁屏/AOD、监听中断和长时间息屏。只有同等正确性和切换时延下 Rust 的进程 CPU 时间或唤醒次数相对 Shell 改善至少 20%，且超出重复测试波动，才考虑把 Rust 版作为推荐版本。
+用 Perfetto 记录模块进程及其子进程的 CPU 时间、调度唤醒和进程启动。核对 `dumpsys` 次数、HAL 调用和前台切换时延。电量使用设备可读的电量计或功耗轨。另测分屏、悬浮窗、锁屏/AOD、监听中断和长时间息屏。只有同等正确性和切换时延下 Rust 的进程 CPU 时间或唤醒次数相对 Shell 改善至少 20%，且超出重复测试波动，才考虑把 Rust 监听作为默认选择。
 
 ## 反馈
 
-请通过 [GitHub Issues](https://github.com/FIOIU8/ColorOSTouch/issues) 反馈问题，并附上设备型号、ColorOS 版本、安装包类型（Shell / Rust）、复现步骤和诊断页日志。
+请通过 [GitHub Issues](https://github.com/FIOIU8/ColorOSTouch/issues) 反馈问题，并附上设备型号、ColorOS 版本、监听后端（Shell / Rust）、复现步骤和诊断页日志。
 
 ## 作者与许可证
 

@@ -54,8 +54,19 @@ module_edition() {
     edition=$(awk -F= '$1 == "edition" { print $2; exit }' "$MODDIR/edition.conf" 2>/dev/null)
     case "$edition" in
         rust) printf 'rust\n' ;;
+        universal) printf 'universal\n' ;;
         *) printf 'shell\n' ;;
     esac
+}
+
+# The merged package ships both listeners. New installs stay on the Shell
+# listener until the user opts into Rust; upgrades keep their saved choice.
+default_backend() {
+    if [ "${COLOROS_DEFAULT_BACKEND:-shell}" = rust ] && [ "$(rust_check)" = ok ]; then
+        printf 'rust\n'
+    else
+        printf 'shell\n'
+    fi
 }
 
 ensure_profile() {
@@ -69,7 +80,7 @@ ensure_profile() {
     local temp
     temp=$(mktemp "$MODDIR/.profile.XXXXXX") || return 1
     if {
-        printf 'schema=1\nbackend=%s\n[rules]\n' "$(module_edition)"
+        printf 'schema=1\nbackend=%s\n[rules]\n' "$(default_backend)"
         cat "$MODDIR/touch_opt.conf" && printf '\n[rates]\n' && cat "$MODDIR/rate_code.conf" &&
         printf '\n[monitor]\n' && sed -e 's/^fallback_method=observer$/fallback_method=polling/' -e 's/^fallback_package=/fallback_app=/' "$MODDIR/monitor_config.conf" &&
         printf '\n[names]\n' && cat "$MODDIR/app_names.conf"
@@ -126,9 +137,9 @@ load_profile() {
         esac
     done < "$temp"
     rm -f "$temp"
-    # The installed package is locked to its build edition; the profile keeps
-    # a backend line for schema compatibility but cannot switch it at runtime.
-    configured_backend=$(module_edition)
+    # The backend line is the user's listener preference, editable from the
+    # WebUI. Both listeners ship in the merged package, so no reinstall is
+    # needed to switch; a shell-only development build simply ignores "rust".
 }
 
 # Last matching entry wins, as it does in the configuration editor.
