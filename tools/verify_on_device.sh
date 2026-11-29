@@ -86,12 +86,29 @@ if ctl save 'bm90IHZhbGlk'; then fail invalid_config_accepted; fi
 ctl config | cmp - before || fail invalid_config_changed_file
 if [ "${TOUCH_TEST_RUST_FAIL:-0}" = 1 ] || [ "${TOUCH_TEST_RUST_BROKEN:-0}" = 1 ]; then
     [ -f module/bin/touch-listener ] || fail native_binary_missing
+    # Exercise the listener failure path with a script standing in for the ELF.
+    export COLOROS_RUST_SKIP_ELF=1
     cat > module/bin/touch-listener <<'SH'
 #!/system/bin/sh
 printf '@native-error:spawn\n'
 exit 1
 SH
     chmod 0755 module/bin/touch-listener
+fi
+if [ "${TOUCH_TEST_RUST_FALLBACK:-0}" = 1 ]; then
+    [ -f module/bin/touch-listener ] || fail native_binary_missing
+    unset COLOROS_RUST_SKIP_ELF
+    printf '#!/system/bin/sh\nexit 0\n' > module/bin/touch-listener
+    chmod 0755 module/bin/touch-listener
+    ctl enable
+    expect backend=shell
+    expect backend_error=rust_elf_invalid
+    expect fallback=1
+    expect state=degraded
+    ctl disable
+    expect enabled=0
+    tap 'Non-ELF Rust listener falls back to Shell at startup'
+    exit 0
 fi
 ctl enable
 ctl enable
@@ -229,6 +246,37 @@ printf 'Awake\n' > power
 line 'screen_toggled: 1'
 expect rate=240
 tap 'Confirmed sleep restores global, suppresses foreground queries and wake restores rule'
+pid=$(ctl status | sed -n 's/^pid=//p')
+IFS=' ' read -r owner owner_token boot session < runtime/owner
+kill -KILL "$owner"
+n=0
+new_owner=
+new_token=
+new_boot=
+new_session=
+while [ "$n" -lt 75 ]; do
+    if [ -r runtime/owner ]; then
+        IFS=' ' read -r new_owner new_token new_boot new_session < runtime/owner
+        if [ -n "$new_owner" ] && [ "$new_owner" != "$owner" ] && [ -n "$new_session" ]; then break; fi
+    fi
+    sleep .15
+    n=$((n + 1))
+done
+[ -n "$new_owner" ] && [ "$new_owner" != "$owner" ] || fail supervisor_not_replaced
+expect state=running
+newer=$(ctl status | sed -n 's/^pid=//p')
+[ -n "$newer" ] && [ "$newer" != "$pid" ] || fail worker_not_replaced
+pid=$newer
+tap 'A killed supervisor is replaced by the worker handoff'
+pid=$(ctl status | sed -n 's/^pid=//p')
+rate=$(ctl status | sed -n 's/^rate=//p')
+ctl restart
+expect state=running
+newer=$(ctl status | sed -n 's/^pid=//p')
+[ "$newer" != "$pid" ] || fail restart_kept_worker
+[ "$(ctl status | sed -n 's/^rate=//p')" = "$rate" ] || fail restart_changed_rate
+pid=$newer
+tap 'Restart replaces the worker without changing the rate'
 IFS=' ' read -r owner owner_token boot session < runtime/owner
 IFS=' ' read -r logger token < "runtime/$session/logger"
 kill -KILL "$logger"
@@ -257,3 +305,18 @@ while [ -f runtime/owner ] && [ "$n" -lt 60 ]; do sleep .15; n=$((n + 1)); done
 ! kill -0 "$new_logger" 2>/dev/null || fail shutdown_logger
 [ "$(tail -n 1 touch_calls)" = '-c wo 0 26 0' ] || fail shutdown_restore
 tap 'Event reconnect, single worker, disable restoration and child cleanup'
+ctl enable
+expect state=running
+pid=$(ctl status | sed -n 's/^pid=//p')
+IFS=' ' read -r owner owner_token boot session < runtime/owner
+kill -KILL "$owner"
+# Disable before the worker's next handoff tick: the flag must win.
+ctl disable
+expect enabled=0
+n=0
+while [ -f runtime/owner ] && [ "$n" -lt 60 ]; do sleep .15; n=$((n + 1)); done
+[ ! -f runtime/owner ] || fail orphan_disable_owner
+n=0
+while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 60 ]; do sleep .15; n=$((n + 1)); done
+! kill -0 "$pid" 2>/dev/null || fail orphan_disable_worker
+tap 'Disable after supervisor death stops the orphan worker'

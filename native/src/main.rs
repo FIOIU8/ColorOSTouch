@@ -161,24 +161,18 @@ impl Merger {
     }
 }
 
-fn is_live(line: &str, cutoff: Duration) -> bool {
-    let Some(stamp) = line.split_ascii_whitespace().next() else {
-        return false;
-    };
-    let Some((seconds, fraction)) = stamp.split_once('.') else {
-        return false;
-    };
+fn stamp_of(line: &str) -> Option<Duration> {
+    let stamp = line.split_ascii_whitespace().next()?;
+    let (seconds, fraction) = stamp.split_once('.')?;
     if fraction.len() > 9 || fraction.is_empty() {
-        return false;
+        return None;
     }
     match (seconds.parse(), fraction.parse::<u32>()) {
-        (Ok(seconds), Ok(fraction_value)) => {
-            Duration::new(
-                seconds,
-                fraction_value * 10_u32.pow(9 - fraction.len() as u32),
-            ) > cutoff
-        }
-        _ => false,
+        (Ok(seconds), Ok(fraction_value)) => Some(Duration::new(
+            seconds,
+            fraction_value * 10_u32.pow(9 - fraction.len() as u32),
+        )),
+        _ => None,
     }
 }
 
@@ -231,9 +225,10 @@ mod tests {
     #[test]
     fn drops_historical_event() {
         let cutoff = Duration::from_millis(12_100);
-        assert!(!is_live("12.099 rest", cutoff));
-        assert!(!is_live("12.100 rest", cutoff));
-        assert!(is_live("12.101 rest", cutoff));
+        assert!(stamp_of("12.099 rest").unwrap() <= cutoff);
+        assert!(stamp_of("12.100 rest").unwrap() <= cutoff);
+        assert!(stamp_of("12.101 rest").unwrap() > cutoff);
+        assert_eq!(stamp_of("no-stamp"), None);
     }
 
     #[test]

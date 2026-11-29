@@ -59,7 +59,13 @@ module_edition() {
 }
 
 ensure_profile() {
-    [ -f "$CONFIG" ] && return 0
+    if [ -f "$CONFIG" ]; then
+        validate_profile "$CONFIG" && return 0
+        # Keep the damaged profile for inspection, then rebuild from the
+        # packaged defaults so a broken file cannot leave the module unusable.
+        mv -f "$CONFIG" "$CONFIG.bad" 2>/dev/null || return 1
+        log_message "error=config_recovered"
+    fi
     local temp
     temp=$(mktemp "$MODDIR/.profile.XXXXXX") || return 1
     if {

@@ -224,6 +224,8 @@ target=$target
 rate=$applied
 global=$global_rate
 backend=$backend
+fallback=$fallback
+supervisor=$supervisor_state
 mode=$mode
 error=${error:-$stream_error}
 backend_error=$backend_error"
@@ -351,7 +353,9 @@ sync_screen() {
 
 finish_worker() {
     trap '' HUP INT TERM
-    if [ "${stopping:-0}" = 0 ]; then
+    # A handoff or a restart keeps the current rate; only a real stop restores
+    # the global rate, otherwise the HAL would flicker between two values.
+    if [ "${stopping:-0}" = 0 ] && [ "${handoff:-0}" = 0 ]; then
         stopping=1
         if [ -n "$last_command" ]; then
             target=$global_rate
@@ -360,7 +364,58 @@ finish_worker() {
     fi
     worker_publish
     retire_listener
+    rm -f "$SESSION/restart"
     [ -z "${listener_pid:-}" ] || kill -TERM "$listener_pid" 2>/dev/null || true
+}
+
+on_worker_signal() {
+    if [ -f "$SESSION/restart" ]; then
+        handoff=1
+        # Never leave the marker behind: a later stop must restore the rate.
+        rm -f "$SESSION/restart"
+    fi
+    # A supervisor that is already gone means this is a handoff too. Restoring
+    # the global rate here would make the HAL flicker before the new worker
+    # re-applies the app rate.
+    if [ "$handoff" = 0 ] && [ "$(owner_session_state)" != alive ]; then
+        handoff=1
+    fi
+    finish_worker
+    exit 75
+}
+
+# The supervisor identity this worker was started with. "replaced" means a new
+# supervisor is already running and this worker must hand over.
+owner_session_state() {
+    local pid start boot name
+    IFS=' ' read -r pid start boot name 2>/dev/null < "$RUN/owner" || { printf 'missing\n'; return; }
+    if [ "$boot" != "$(boot_id)" ] || ! identity_matches "$pid" "$start"; then
+        printf 'missing\n'
+    elif [ "$name" = "${SESSION##*/}" ]; then
+        printf 'alive\n'
+    else
+        printf 'replaced\n'
+    fi
+}
+
+try_rust_again() {
+    [ "$fallback" = 1 ] || return 0
+    if [ "$(rust_verify)" != ok ]; then
+        rust_retry_at=$((SECONDS + 1800))
+        return 1
+    fi
+    fallback=0
+    backend=rust
+    backend_error=
+    listening=0
+    stream_ready=0
+    reader_announced=0
+    rust_failures=0
+    rust_down_since=0
+    rust_retry_at=0
+    retire_listener
+    start_listener rust
+    worker_publish
 }
 
 worker_main() {
@@ -370,21 +425,41 @@ worker_main() {
     local reader_announced listener_started logger_pid logger_start
     local seen_awake seen_asleep retry_delay=1 stopping=0 rust_failures=0 screen_hint confirmed native_error=
     local confirm_pending=0 last_confirm_cs=0 confirm_start_cs=0 confirm_gap_cs previous_foreground=
-    local confirm_after_app
+    local confirm_after_app supervisor_state=alive next_supervisor=0 next_handoff=0 handoff=0 tick=0
+    local fallback=0 rust_retry_at=0 rust_down_since=0 rust_reason=
     confirm_gap_cs=${TOUCH_CONFIRM_GAP_MS:-500}
     case "$confirm_gap_cs" in ''|*[!0-9]*) confirm_gap_cs=500 ;; esac
     confirm_gap_cs=$((confirm_gap_cs / 10))
     confirm_after_app=${TOUCH_CONFIRM_AFTER_APP:-1}
     case "$confirm_after_app" in 0|1) ;; *) confirm_after_app=1 ;; esac
     worker_start=$(proc_start "$$") || return 1
-    load_profile || { log_message error=config_invalid; return 1; }
+    # The supervisor runs at -1000 so it can rebuild a lost worker. This process
+    # and its listener stay reclaimable: a runaway child is killed and restarted.
+    printf '%s\n' 0 > /proc/self/oom_score_adj 2>/dev/null || true
+    if ! load_profile; then
+        if ensure_profile && load_profile; then
+            log_message "error=config_recovered"
+        else
+            log_message error=config_invalid
+            return 1
+        fi
+    fi
     preferred=$(module_edition)
     backend=$preferred
-    if [ "$backend" = rust ] && [ "$(rust_capability)" != 1 ]; then
-        backend_error=rust_unavailable
+    if [ "$backend" = rust ]; then
+        rust_reason=$(rust_verify)
+        if [ "$rust_reason" != ok ]; then
+            # Keep the event source alive instead of retrying a listener that
+            # cannot load: Rust is an optimisation, the Shell path is the floor.
+            backend=shell
+            fallback=1
+            backend_error=rust_$rust_reason
+            rust_retry_at=$((SECONDS + 1800))
+            log_message "error=backend_fallback reason=$rust_reason"
+        fi
     fi
     exec 3<> "$SESSION/inbox"
-    trap 'finish_worker; exit 0' HUP INT TERM
+    trap 'on_worker_signal' HUP INT TERM
     mode=recovery
     next_retry=0
     start_listener "$backend"
@@ -392,6 +467,42 @@ worker_main() {
     next_focus=0
     worker_publish
     while :; do
+        # A stop must win over a handoff, so this check comes first.
+        enabled || break
+        if [ "$next_supervisor" -le "$SECONDS" ]; then
+            supervisor_state=$(owner_session_state)
+            case "$supervisor_state" in
+                replaced)
+                    handoff=1
+                    finish_worker
+                    return 75
+                    ;;
+                missing)
+                    if [ "$next_handoff" -le "$SECONDS" ]; then
+                        start_service
+                        tick=0
+                        while [ "$tick" -lt 12 ]; do
+                            supervisor_state=$(owner_session_state)
+                            case "$supervisor_state" in alive|replaced) break ;; esac
+                            sleep 0.25
+                            tick=$((tick + 1))
+                        done
+                        if [ "$supervisor_state" != missing ]; then
+                            handoff=1
+                            finish_worker
+                            return 75
+                        fi
+                        next_handoff=$((SECONDS + 60))
+                        log_message "error=handoff_failed"
+                        worker_publish
+                    fi
+                    ;;
+            esac
+            next_supervisor=$((SECONDS + 5))
+        fi
+        if [ "$fallback" = 1 ] && [ "$rust_retry_at" -gt 0 ] && [ "$SECONDS" -ge "$rust_retry_at" ]; then
+            try_rust_again
+        fi
         if [ "$listening" = 1 ] && [ "$next_probe" -le "$SECONDS" ]; then
             if ! proc_start "$listener_pid" >/dev/null; then
                 wait "$listener_pid" 2>/dev/null || true
@@ -403,7 +514,26 @@ worker_main() {
                 log_message "error=$stream_error backend=$backend${native_error:+ native_error=$native_error}"
                 if [ "$backend" = rust ]; then
                     rust_failures=$((rust_failures + 1))
-                    if [ "$rust_failures" -ge 2 ]; then
+                    [ "$rust_down_since" -gt 0 ] || rust_down_since=$SECONDS
+                    if [ "$fallback" = 0 ] &&
+                        [ "$rust_failures" -ge 3 ] &&
+                        [ "$((SECONDS - rust_down_since))" -ge 60 ]; then
+                        # Three failures inside a minute means the listener is
+                        # not going to recover on its own. Switch the event
+                        # source and retry Rust later, with the state visible.
+                        fallback=1
+                        backend=shell
+                        backend_error=rust_failed
+                        rust_retry_at=$((SECONDS + 1800))
+                        log_message "error=backend_fallback reason=rust_failed failures=$rust_failures"
+                        stream_error=
+                        listening=0
+                        retire_listener
+                        next_retry=0
+                        sync_screen force
+                        worker_publish
+                        continue
+                    elif [ "$rust_failures" -ge 2 ]; then
                         backend_error=rust_failed
                     elif [ "$reader_announced" = 0 ]; then
                         backend_error=rust_start_failed
@@ -411,7 +541,7 @@ worker_main() {
                 fi
                 [ "$((SECONDS - listener_started))" -lt 30 ] || retry_delay=1
                 next_retry=$((SECONDS + retry_delay))
-                [ "$retry_delay" -ge 32 ] || retry_delay=$((retry_delay * 2))
+                [ "$retry_delay" -ge 8 ] || retry_delay=$((retry_delay * 2))
                 sync_screen force
                 worker_publish
             elif [ "$stream_ready" = 1 ]; then
@@ -426,8 +556,11 @@ worker_main() {
                 stream_ready=1
                 stream_error=
                 rust_failures=0
+                rust_down_since=0
                 next_probe=$((SECONDS + 5))
-                case "$backend_error" in rust_start_failed|rust_failed|rust_unavailable) backend_error= ;; esac
+                if [ "$fallback" = 0 ]; then
+                    case "$backend_error" in rust_start_failed|rust_failed) backend_error= ;; esac
+                fi
                 sync_screen force
                 worker_publish
             elif [ "$((SECONDS - listener_started))" -ge 5 ]; then
@@ -456,7 +589,7 @@ worker_main() {
         fi
         # No periodic power or focus query while safely paused on a verified stream.
         wait_for=0
-        for deadline in "$next_power" "$next_focus"; do
+        for deadline in "$next_power" "$next_focus" "$next_supervisor"; do
             if [ "$deadline" -gt 0 ] && { [ "$wait_for" = 0 ] || [ "$deadline" -lt "$wait_for" ]; }; then wait_for=$deadline; fi
         done
         if [ "$listening" = 0 ] && { [ "$wait_for" = 0 ] || [ "$next_retry" -lt "$wait_for" ]; }; then wait_for=$next_retry; fi
@@ -479,7 +612,12 @@ worker_main() {
                 error=
                 if [ "$screen" = asleep ]; then set_screen asleep; else sync_screen force; fi
                 ;;
-            @resync) next_probe=$SECONDS; sync_screen force ;;
+            @resync)
+                next_probe=$SECONDS
+                # "Detect again" is also the manual escape from a Rust fallback.
+                [ "$fallback" = 0 ] || try_rust_again
+                sync_screen force
+                ;;
             @ready)
                 reader_announced=1
                 next_probe=$((SECONDS + 1))

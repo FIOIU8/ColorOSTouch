@@ -1,13 +1,23 @@
-use super::{classify, is_live, Event, Merger};
+use super::{classify, stamp_of, Event, Merger};
+use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::raw::{c_int, c_ulong};
-use std::process::{Command, Stdio};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PR_SET_PDEATHSIG: c_int = 1;
+const SIGKILL: c_int = 9;
 const SIGTERM: c_int = 15;
 const POLLIN: i16 = 1;
+
+/// How often a blocked reader wakes to check that its logcat child is alive.
+const HEALTH_INTERVAL: Duration = Duration::from_secs(60);
+/// A timestamp this far behind the previous one means the wall clock moved.
+const CLOCK_TOLERANCE: Duration = Duration::from_secs(5);
+/// A single partial line larger than this is discarded instead of buffered.
+const MAX_PENDING: usize = 65536;
 
 #[repr(C)]
 struct PollFd {
@@ -55,8 +65,32 @@ fn report(kind: &str) {
     let _ = out.flush();
 }
 
+/// `logcat` is a grandchild of the worker, so `PR_SET_PDEATHSIG` on this process
+/// does not cover it. Setting the death signal before exec makes the kernel kill
+/// it even when this process is SIGKILLed.
+fn spawn_logcat(shell: &OsStr, script: &OsStr, session: &OsStr) -> io::Result<Child> {
+    let mut command = Command::new(shell);
+    command
+        .arg(script)
+        .arg("--logcat")
+        .arg(session)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped());
+    unsafe {
+        command.pre_exec(|| {
+            if prctl(PR_SET_PDEATHSIG, SIGKILL as c_ulong) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command.spawn()
+}
+
 pub fn listen() -> io::Result<()> {
     adopt_parent_exit();
+    // `panic = "abort"` still runs the hook before aborting.
+    std::panic::set_hook(Box::new(|_| report("panic")));
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let [shell, script, session] = arguments.as_slice() else {
         report("args");
@@ -68,14 +102,7 @@ pub fn listen() -> io::Result<()> {
     let cutoff = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    let mut child = match Command::new(shell)
-        .arg(script)
-        .arg("--logcat")
-        .arg(session)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-    {
+    let mut child = match spawn_logcat(shell, script, session) {
         Ok(child) => child,
         Err(error) => {
             report("spawn");
@@ -88,17 +115,32 @@ pub fn listen() -> io::Result<()> {
         let _ = child.wait();
         return Err(io::Error::other("native listener started without a pipe"));
     };
-    let result = forward(reader, io::stdout().lock(), cutoff);
+    let result = {
+        let mut alive = || !matches!(child.try_wait(), Ok(Some(_)));
+        forward(reader, io::stdout().lock(), cutoff, &mut alive)
+    };
     let _ = child.kill();
     let _ = child.wait();
-    result
+    match result {
+        // The worker closed the inbox: a normal shutdown, not a failure.
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        other => other,
+    }
 }
 
-fn forward(reader: impl Read + AsRawFd, mut out: impl Write, cutoff: Duration) -> io::Result<()> {
+fn forward<R, W, F>(reader: R, mut out: W, mut cutoff: Duration, mut alive: F) -> io::Result<()>
+where
+    R: Read + AsRawFd,
+    W: Write,
+    F: FnMut() -> bool,
+{
     let mut reader = reader;
     let mut incoming = Vec::new();
     let mut chunk = [0_u8; 8192];
     let mut merger = Merger::new();
+    let mut last_stamp: Option<Duration> = None;
+    let mut overflow_reported = false;
+    let mut next_health = Instant::now() + HEALTH_INTERVAL;
     writeln!(out, "@ready")?;
     out.flush()?;
     loop {
@@ -120,6 +162,21 @@ fn forward(reader: impl Read + AsRawFd, mut out: impl Write, cutoff: Duration) -
                     continue;
                 }
                 Ok(true) => {}
+            }
+        } else if Instant::now() >= next_health {
+            // One non-blocking poll per minute keeps the idle path at a single
+            // read syscall while still noticing a logcat that stopped.
+            match wait_readable(reader.as_raw_fd(), 0) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+                Ok(false) => {
+                    next_health = Instant::now() + HEALTH_INTERVAL;
+                    if !alive() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Ok(true) => next_health = Instant::now() + HEALTH_INTERVAL,
             }
         }
         let count = loop {
@@ -147,8 +204,23 @@ fn forward(reader: impl Read + AsRawFd, mut out: impl Write, cutoff: Duration) -
             let Ok(line) = std::str::from_utf8(&line[..line.len() - 1]) else {
                 continue;
             };
-            if !is_live(line, cutoff) {
+            let Some(stamp) = stamp_of(line) else {
                 continue;
+            };
+            // A backwards jump means the wall clock changed, not that every
+            // following event is stale; re-base the cutoff instead of dropping
+            // the whole stream until the clock catches up.
+            if let Some(previous) = last_stamp {
+                if stamp + CLOCK_TOLERANCE < previous {
+                    cutoff = stamp.saturating_sub(Duration::from_secs(1));
+                    last_stamp = Some(stamp);
+                }
+            }
+            if stamp <= cutoff {
+                continue;
+            }
+            if last_stamp.is_none_or(|previous| stamp > previous) {
+                last_stamp = Some(stamp);
             }
             let Some(event) = classify(line) else {
                 continue;
@@ -165,8 +237,14 @@ fn forward(reader: impl Read + AsRawFd, mut out: impl Write, cutoff: Duration) -
             }
         }
         incoming.drain(..consumed);
-        if incoming.len() > 65536 {
+        if incoming.len() > MAX_PENDING {
+            // The remainder is one unterminated line; drop it and say so once.
             incoming.clear();
+            if !overflow_reported {
+                overflow_reported = true;
+                writeln!(out, "@native-error:line_too_long")?;
+                out.flush()?;
+            }
         }
     }
 }
@@ -209,14 +287,20 @@ mod tests {
         }
     }
 
-    fn spawn_forward() -> (UnixStream, Collector, thread::JoinHandle<io::Result<()>>) {
+    fn spawn_forward_with(
+        cutoff: Duration,
+    ) -> (UnixStream, Collector, thread::JoinHandle<io::Result<()>>) {
         let (reader, writer) = UnixStream::pair().unwrap();
         let sink = Collector::default();
         let handle = {
             let sink = sink.clone();
-            thread::spawn(move || forward(reader, sink, Duration::ZERO))
+            thread::spawn(move || forward(reader, sink, cutoff, || true))
         };
         (writer, sink, handle)
+    }
+
+    fn spawn_forward() -> (UnixStream, Collector, thread::JoinHandle<io::Result<()>>) {
+        spawn_forward_with(Duration::ZERO)
     }
 
     const APP_ONE: &[u8] = b"12.200 1 1 I wm_set_resumed_activity: [0,one.app/.Main,resume]\n";
@@ -277,6 +361,50 @@ mod tests {
         drop(writer);
         handle.join().unwrap().unwrap();
         let records = sink.records();
+        assert!(
+            records.iter().any(|(_, line)| line == "@app:one.app"),
+            "{records:?}"
+        );
+    }
+
+    #[test]
+    fn clock_rollback_keeps_events() {
+        let (mut writer, sink, handle) = spawn_forward_with(Duration::from_secs(12));
+        writer
+            .write_all(b"12.500 1 1 I wm_set_resumed_activity: [0,one.app/.Main,resume]\n")
+            .unwrap();
+        writer
+            .write_all(b"5.000 1 1 I wm_set_resumed_activity: [0,two.app/.Main,resume]\n")
+            .unwrap();
+        thread::sleep(Duration::from_millis(400));
+        drop(writer);
+        handle.join().unwrap().unwrap();
+        let records = sink.records();
+        assert!(
+            records.iter().any(|(_, line)| line == "@conflict"),
+            "the rolled-back line must still be processed: {records:?}"
+        );
+    }
+
+    #[test]
+    fn oversized_line_is_reported_once() {
+        let (mut writer, sink, handle) = spawn_forward();
+        // A real overlong logcat line still ends with a newline; the following
+        // line must not be glued to the truncated remainder.
+        writer.write_all(&vec![b'x'; MAX_PENDING + 1024]).unwrap();
+        writer.write_all(b"\n").unwrap();
+        // Let the reader hit the limit and discard before the next line arrives.
+        thread::sleep(Duration::from_millis(100));
+        writer.write_all(APP_ONE).unwrap();
+        thread::sleep(Duration::from_millis(400));
+        drop(writer);
+        handle.join().unwrap().unwrap();
+        let records = sink.records();
+        let reports = records
+            .iter()
+            .filter(|(_, line)| line == "@native-error:line_too_long")
+            .count();
+        assert_eq!(reports, 1, "{records:?}");
         assert!(
             records.iter().any(|(_, line)| line == "@app:one.app"),
             "{records:?}"

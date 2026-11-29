@@ -31,6 +31,37 @@ lock_tool() {
         return 127
     fi
 }
+lock_ready() {
+    command -v flock >/dev/null 2>&1 && return 0
+    [ -x /data/adb/ksu/bin/busybox ] || [ -x /data/adb/magisk/busybox ]
+}
+# flock when available; otherwise an atomic mkdir lease with the same identity
+# checks. A lease left by a dead process is reclaimed once, never trusted.
+lock_acquire() {
+    local name=$1 fd=$2 pid start boot
+    if lock_ready; then
+        eval "exec $fd> \"\$RUN/$name.lock\""
+        eval "lock_tool -n 0 <&$fd"
+        return
+    fi
+    if mkdir "$RUN/$name.lock.d" 2>/dev/null; then
+        start=$(proc_start "$$") || return 127
+        printf '%s %s %s\n' "$$" "$start" "$(boot_id)" > "$RUN/$name.lock.d/owner"
+        return 0
+    fi
+    if IFS=' ' read -r pid start boot < "$RUN/$name.lock.d/owner" 2>/dev/null &&
+        [ "$boot" = "$(boot_id)" ] && identity_matches "$pid" "$start"; then
+        return 1
+    fi
+    rm -rf "$RUN/$name.lock.d"
+    mkdir "$RUN/$name.lock.d" 2>/dev/null || return 1
+    start=$(proc_start "$$") || return 127
+    printf '%s %s %s\n' "$$" "$start" "$(boot_id)" > "$RUN/$name.lock.d/owner"
+}
+lock_release() {
+    lock_ready && return 0
+    rm -rf "$RUN/$1.lock.d"
+}
 clock() { date +%s; }
 
 # stat fields after comm start at field 3. Refuse zombies and PID reuse.
@@ -85,8 +116,29 @@ init_runtime() {
 }
 lock_control() {
     init_runtime
-    exec 9> "$RUN/control.lock"
-    lock_tool -n 0 <&9 || fail control_busy
+    lock_acquire control 9 || fail control_busy
+    lock_ready || trap 'lock_release control' EXIT
+}
+wait_for_service() {
+    # Wait until a worker is actually alive, not just a supervisor PID. A rapid
+    # disable/enable can catch the previous supervisor while it is shutting down,
+    # so retry the start after it disappears.
+    local tick=0 pid start
+    while [ "$tick" -lt 32 ]; do
+        if read_owner && [ -r "$SESSION/status" ]; then
+            pid= start=
+            while IFS='=' read -r key value; do
+                case "$key" in pid) pid=$value ;; start) start=$value ;; esac
+            done < "$SESSION/status"
+            identity_matches "$pid" "$start" && return 0
+        fi
+        case "$tick" in
+            4|12|20|28) start_service ;;
+        esac
+        sleep 0.25
+        tick=$((tick + 1))
+    done
+    return 1
 }
 
 send_control() {
@@ -105,7 +157,13 @@ request_control() {
 
 start_service() {
     read_owner && return 0
-    nohup "$SH" "$MODDIR/service.sh" --supervise 9>&- </dev/null >/dev/null 2>&1 &
+    # Detach from the caller's session: a manager that cleans up the boot or
+    # control process group must not take the supervisor with it.
+    if command -v setsid >/dev/null 2>&1; then
+        setsid "$SH" "$MODDIR/service.sh" --supervise 9>&- </dev/null >/dev/null 2>&1 &
+    else
+        nohup "$SH" "$MODDIR/service.sh" --supervise 9>&- </dev/null >/dev/null 2>&1 &
+    fi
 }
 
 show_status() {
@@ -141,31 +199,110 @@ EOF
     fi
 }
 
-rust_capability() {
+rust_check() {
+    [ -x "$MODDIR/bin/touch-listener" ] || { printf 'binary_missing\n'; return; }
     # COLOROS_NATIVE_ABI_OK is a test-only hook for the x86_64 emulator harness.
-    if [ -x "$MODDIR/bin/touch-listener" ] &&
-        { [ "${COLOROS_NATIVE_ABI_OK:-0}" = 1 ] || [ "$(getprop ro.product.cpu.abi)" = arm64-v8a ]; }; then
-        printf '1\n'
-    else
-        printf '0\n'
+    if [ "${COLOROS_NATIVE_ABI_OK:-0}" != 1 ] && [ "$(getprop ro.product.cpu.abi)" != arm64-v8a ]; then
+        printf 'abi_unsupported\n'; return
     fi
+    printf 'ok\n'
+}
+rust_verify() {
+    # The ELF header is checked once at worker start; status only needs rust_check.
+    local reason hex magic machine
+    reason=$(rust_check)
+    [ "$reason" = ok ] || { printf '%s\n' "$reason"; return; }
+    # Test-only: the device harness stands in a script for the binary to exercise
+    # the listener failure path. Release builds never set this.
+    if [ "${COLOROS_RUST_SKIP_ELF:-0}" = 1 ]; then
+        printf 'ok\n'
+        return
+    fi
+    hex=$(od -An -tx1 -N20 -v "$MODDIR/bin/touch-listener" 2>/dev/null | tr -d ' \n')
+    magic=$(printf '%s' "$hex" | cut -c1-8)
+    machine=$(printf '%s' "$hex" | cut -c37-40)
+    if [ "$magic" = 7f454c46 ] && [ "$machine" = b700 ]; then
+        printf 'ok\n'
+    else
+        printf 'elf_invalid\n'
+    fi
+}
+rust_capability() {
+    [ "$(rust_check)" = ok ] && printf '1\n' || printf '0\n'
+}
+
+retire_session() {
+    local file pid start
+    for file in "$1/logger" "$1/listener"; do
+        if [ -r "$file" ] && IFS=' ' read -r pid start 2>/dev/null < "$file" &&
+            identity_matches "$pid" "$start"; then
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    done
+}
+
+# A crashed supervisor leaves its worker and FIFOs behind. Reclaim them before a
+# new worker starts, so two processes never drive the HAL at once.
+takeover_sessions() {
+    local dir pid start key value tick glob=0 dir_boot current_boot
+    current_boot=$(boot_id)
+    case $- in *f*) glob=1 ;; esac
+    set +f
+    for dir in "$RUN"/session.*; do
+        [ -d "$dir" ] || continue
+        dir_boot=
+        IFS= read -r dir_boot 2>/dev/null < "$dir/boot" || dir_boot=
+        # Anything created before this boot is dead by definition. Remove it
+        # without trusting boot-relative start times against new PIDs.
+        if [ -n "$current_boot" ] && [ -n "$dir_boot" ] && [ "$dir_boot" != "$current_boot" ]; then
+            rm -rf "$dir"
+            continue
+        fi
+        pid= start=
+        if [ -r "$dir/status" ]; then
+            while IFS='=' read -r key value; do
+                case "$key" in pid) pid=$value ;; start) start=$value ;; esac
+            done < "$dir/status"
+        fi
+        if identity_matches "$pid" "$start"; then
+            kill -TERM "$pid" 2>/dev/null || true
+            tick=0
+            while [ "$tick" -lt 20 ] && identity_matches "$pid" "$start"; do
+                sleep 0.1
+                tick=$((tick + 1))
+            done
+            if identity_matches "$pid" "$start"; then kill -KILL "$pid" 2>/dev/null || true; fi
+        fi
+        retire_session "$dir"
+        rm -rf "$dir"
+    done
+    [ "$glob" = 0 ] || set -f
 }
 
 supervise() {
     init_runtime
-    exec 8> "$RUN/service.lock"
-    lock_tool -n 0 <&8
+    lock_acquire service 8
     case "$?" in
         0) ;;
-        127) printf 'error=flock_unavailable\n' > "$RUN/boot.error"; return 1 ;;
+        127) printf 'error=lock_unavailable\n' > "$RUN/boot.error"; return 1 ;;
         *) return 0 ;;
     esac
-    rm -f "$RUN/boot.error" "$RUN/stop.status"
-    enabled || { module_description disabled; return 0; }
-    SESSION=$(mktemp -d "$RUN/session.XXXXXX") || return 1
     trap 'supervisor_cleanup' EXIT
+    # Keep the supervisor out of the OOM killer's candidate set. The worker and
+    # listener stay reclaimable so a runaway child is killed and restarted.
+    printf '%s\n' -1000 > /proc/self/oom_score_adj 2>/dev/null ||
+        printf '%s\n' -900 > /proc/self/oom_score_adj 2>/dev/null || true
+    rm -f "$RUN/boot.error" "$RUN/stop.status"
+    takeover_sessions
+    if ! enabled; then
+        read_owner || rm -f "$RUN/owner"
+        module_description disabled
+        return 0
+    fi
+    SESSION=$(mktemp -d "$RUN/session.XXXXXX") || return 1
     trap 'exit 0' HUP INT TERM
     supervisor_worker=
+    printf '%s\n' "$(boot_id)" > "$SESSION/boot" || return 1
     mkfifo "$SESSION/inbox" || return 1
     printf '%s %s %s %s\n' "$$" "$(proc_start "$$")" "$(boot_id)" "${SESSION##*/}" > "$SESSION/owner"
     mv -f "$SESSION/owner" "$RUN/owner" || return 1
@@ -185,6 +322,8 @@ supervise() {
         retire_listener
         enabled || break
         if [ "$result" = 75 ]; then
+            # A requested restart or handoff is not an error.
+            rm -f "$SESSION/supervisor.error"
             delay=1
         else
             printf 'error=worker_exited\n' > "$SESSION/supervisor.error"
@@ -203,7 +342,7 @@ supervise() {
 supervisor_cleanup() {
     trap '' HUP INT TERM
     [ -z "${supervisor_sleep:-}" ] || kill "$supervisor_sleep" 2>/dev/null || true
-    if [ -n "$supervisor_worker" ]; then
+    if [ -n "${supervisor_worker:-}" ]; then
         kill -TERM "$supervisor_worker" 2>/dev/null || true
         for tick in 1 2 3 4 5 6 7 8; do
             proc_start "$supervisor_worker" >/dev/null || break
@@ -211,10 +350,13 @@ supervisor_cleanup() {
         done
         if proc_start "$supervisor_worker" >/dev/null; then kill -KILL "$supervisor_worker" 2>/dev/null || true; fi
     fi
-    retire_listener
-    rm -f "$RUN/owner" "$SESSION/inbox" "$SESSION/status" "$SESSION/status.tmp" \
-        "$SESSION/supervisor.error" "$SESSION/owner" "$SESSION/raw"
-    rmdir "$SESSION" 2>/dev/null || true
+    if [ -n "${SESSION:-}" ]; then
+        retire_listener
+        rm -f "$RUN/owner" "$SESSION/inbox" "$SESSION/status" "$SESSION/status.tmp" \
+            "$SESSION/supervisor.error" "$SESSION/owner" "$SESSION/raw" "$SESSION/boot"
+        rmdir "$SESSION" 2>/dev/null || true
+    fi
+    lock_release service
     enabled || module_description disabled
 }
 
@@ -240,13 +382,93 @@ case "${1:-}" in
         ensure_profile || fail config_invalid
         set_enabled 1 || fail enable_failed
         start_service
+        # Report a start that never produced a verifiable supervisor instead of
+        # leaving the switch on with nothing running.
+        wait_for_service || fail enable_failed
         ;;
     disable)
         lock_control
         set_enabled 0 || fail disable_failed
-        if read_owner && ! send_control stop; then
-            identity_matches "$owner_pid" "$owner_start" && kill -TERM "$owner_pid" 2>/dev/null || true
+        # An orphan worker notices the flag within one probe cycle. If a
+        # supervisor is reachable, stop it through the inbox first.
+        if read_owner; then
+            if ! send_control stop; then
+                identity_matches "$owner_pid" "$owner_start" && kill -TERM "$owner_pid" 2>/dev/null || true
+            fi
+        else
+            log_message "error=disable_owner_missing"
         fi
+        ;;
+    restart)
+        lock_control
+        enabled || fail disabled
+        restart_pid= restart_start=
+        if read_owner && [ -r "$SESSION/status" ]; then
+            while IFS='=' read -r key value; do
+                case "$key" in pid) restart_pid=$value ;; start) restart_start=$value ;; esac
+            done < "$SESSION/status"
+        fi
+        if identity_matches "$restart_pid" "$restart_start"; then
+            : > "$SESSION/restart"
+            kill -TERM "$restart_pid" 2>/dev/null || true
+            tick=0
+            while [ "$tick" -lt 32 ]; do
+                sleep 0.25
+                tick=$((tick + 1))
+                [ -r "$SESSION/status" ] || continue
+                restart_new= restart_new_start=
+                while IFS='=' read -r key value; do
+                    case "$key" in pid) restart_new=$value ;; start) restart_new_start=$value ;; esac
+                done < "$SESSION/status"
+                if identity_matches "$restart_new" "$restart_new_start" &&
+                    [ "$restart_new" != "$restart_pid" ]; then
+                    exit 0
+                fi
+            done
+            fail restart_failed
+        fi
+        # No verifiable worker: replace the whole tree.
+        if read_owner; then
+            identity_matches "$owner_pid" "$owner_start" && kill -TERM "$owner_pid" 2>/dev/null || true
+            tick=0
+            while read_owner && [ "$tick" -lt 40 ]; do
+                sleep 0.1
+                tick=$((tick + 1))
+            done
+        fi
+        start_service
+        wait_for_service || fail restart_failed
+        ;;
+    diag)
+        [ -d "$RUN" ] || { printf 'runtime=missing\n'; exit 0; }
+        printf 'edition=%s\n' "$(module_edition)"
+        enabled && printf 'enabled=1\n' || printf 'enabled=0\n'
+        if read_owner; then
+            printf 'supervisor=%s\nsupervisor_start=%s\n' "$owner_pid" "$owner_start"
+            printf 'supervisor_oom=%s\n' "$(cat "/proc/$owner_pid/oom_score_adj" 2>/dev/null)"
+            printf 'supervisor_fds=%s\n' "$(ls "/proc/$owner_pid/fd" 2>/dev/null | wc -l)"
+        else
+            printf 'supervisor=missing\n'
+        fi
+        if [ -n "${SESSION:-}" ] && [ -r "$SESSION/status" ]; then
+            diag_pid= diag_start=
+            while IFS='=' read -r key value; do
+                case "$key" in
+                    pid) diag_pid=$value ;;
+                    start) diag_start=$value ;;
+                    state|backend|fallback) printf 'worker_%s=%s\n' "$key" "$value" ;;
+                esac
+            done < "$SESSION/status"
+            if identity_matches "$diag_pid" "$diag_start"; then
+                printf 'worker=alive\n'
+                printf 'worker_oom=%s\n' "$(cat "/proc/$diag_pid/oom_score_adj" 2>/dev/null)"
+                printf 'worker_fds=%s\n' "$(ls "/proc/$diag_pid/fd" 2>/dev/null | wc -l)"
+            else
+                printf 'worker=missing\n'
+            fi
+        fi
+        printf 'sessions=%s\n' "$(set +f; ls -d "$RUN"/session.* 2>/dev/null | wc -l)"
+        if validate_profile "$CONFIG" >/dev/null 2>&1; then printf 'config=valid\n'; else printf 'config=invalid\n'; fi
         ;;
     save)
         lock_control

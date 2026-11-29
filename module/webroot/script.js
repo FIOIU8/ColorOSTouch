@@ -78,8 +78,9 @@ if (typeof document !== 'undefined') (() => {
     events:'事件监听', watchlistMode:'名单轮询', recovery:'监听恢复中', screen:'屏幕', awake:'亮屏', asleep:'息屏', mode:'检测方式', updated:'最后更新', reason:'诊断信息', release:'版本类型', official:'正式版',
     saved:'已保存', failed:'操作失败', config_invalid:'配置无效，请检查档位映射、包名和校准间隔', control_busy:'服务繁忙，请稍后重试', copied:'已复制', unavailable:'未找到日志',
     calcRule:'编辑规则', none:'无', turnOn:'开启服务', turnOff:'关闭服务', setGlobal:'切换全局档', foreground_unknown:'无法确认前台应用', event_stream_lost:'事件流中断，正在重连', apply_failed:'触控命令失败或超时',
-    power_unknown:'无法确认屏幕状态', rust_unavailable:'此安装包或设备不支持 Rust 监听', rust_start_failed:'Rust 监听无法启动，正在重试', rust_failed:'Rust 监听启动失败，已切回 Shell', worker_exited:'工作进程已退出，正在重试',
+    power_unknown:'无法确认屏幕状态', rust_unavailable:'此安装包或设备不支持 Rust 监听', rust_start_failed:'Rust 监听无法启动，正在重试', rust_failed:'Rust 监听失败，已降级为 Shell 监听', rust_binary_missing:'Rust 监听文件缺失，已降级为 Shell 监听', rust_abi_unsupported:'设备架构不支持 Rust 监听，已降级为 Shell 监听', rust_elf_invalid:'Rust 监听文件损坏，已降级为 Shell 监听', worker_exited:'工作进程已退出，正在重试',
     restart:'重试启动', resyncSent:'已请求重新检测', restore_failed:'停用时未能恢复全局档', compatibility:'兼容档', readOnly:'读取配置失败，请刷新重试', preview:'浏览器预览',
+    rust_fallback:'Rust 监听不可用，当前由 Shell 监听接管。点击“重新检测”重试 Rust。', restarted:'已重启服务',
   };
   const en = {
     overview:'Overview', rules:'Rules', diagnostics:'Diagnostics', preferences:'Preferences', theme:'Theme', language:'Language', system:'System', light:'Light', dark:'Dark', done:'Done', nav:'Main navigation',
@@ -91,8 +92,9 @@ if (typeof document !== 'undefined') (() => {
     events:'Event stream', watchlistMode:'Watchlist polling', recovery:'Reconnecting', screen:'Screen', awake:'On', asleep:'Off', mode:'Detection', updated:'Last updated', reason:'Diagnostics', release:'Release', official:'Official',
     saved:'Saved', failed:'Operation failed', config_invalid:'Invalid profile. Check rate mappings, package names, and interval.', control_busy:'Service is busy. Try again shortly.', copied:'Copied', unavailable:'No log entries',
     calcRule:'Edit rules', none:'None', turnOn:'Enable service', turnOff:'Disable service', setGlobal:'Set global rate', foreground_unknown:'Foreground app could not be confirmed', event_stream_lost:'Event stream interrupted. Reconnecting.', apply_failed:'Touch command failed or timed out',
-    power_unknown:'Screen state could not be confirmed', rust_unavailable:'Rust is unavailable on this build or device', rust_start_failed:'Rust listener could not start. Retrying.', rust_failed:'Rust listener failed. Switched to Shell.', worker_exited:'Worker stopped. Retrying.',
+    power_unknown:'Screen state could not be confirmed', rust_unavailable:'Rust is unavailable on this build or device', rust_start_failed:'Rust listener could not start. Retrying.', rust_failed:'Rust listener failed. Using the Shell listener.', rust_binary_missing:'Rust listener is missing. Using the Shell listener.', rust_abi_unsupported:'This device cannot run the Rust listener. Using the Shell listener.', rust_elf_invalid:'Rust listener is damaged. Using the Shell listener.', worker_exited:'Worker stopped. Retrying.',
     restart:'Retry start', resyncSent:'Detection requested', restore_failed:'Could not restore the global setting on stop', compatibility:'Compatibility rate', readOnly:'Could not read profile. Refresh to retry.', preview:'Browser preview',
+    rust_fallback:'The Rust listener is unavailable; the Shell listener is handling events. Use Detect again to retry Rust.', restarted:'Service restarted',
   };
 
   const readPref = (key, fallback) => {
@@ -110,13 +112,14 @@ if (typeof document !== 'undefined') (() => {
   const packages = new Map();
   const shortcutOptions = ['calcRule', 'resync', 'diagnostics', 'turnOn', 'turnOff', 'setGlobal', 'none'];
   const sampleProfile = 'schema=1\nbackend=shell\n[rules]\nglobal_sample_rate=125\ncom.tencent.tmgp.sgame=360\ncom.netease.party=240\n[rates]\n125=touchHidlTest -c wo 0 26 0\n240=touchHidlTest -c wo 0 26 1\n360=touchHidlTest -c wo 0 26 12c\n[monitor]\nfallback_enabled=0\npoll_interval=3\n[names]\ncom.tencent.tmgp.sgame=王者荣耀\ncom.netease.party=蛋仔派对\n';
-  const sampleStatus = { enabled:'1', experimental:'1', state:'running', screen:'awake', foreground_package:'com.tencent.tmgp.sgame', rate:'360', target:'360', global:'125', backend:'shell', mode:'events' };
+  const sampleStatus = { enabled:'1', experimental:'1', state:'running', screen:'awake', foreground_package:'com.tencent.tmgp.sgame', rate:'360', target:'360', global:'125', backend:'shell', fallback:'0', supervisor:'alive', mode:'events' };
   let previewProfile = sampleProfile;
   function exec(op, payload) {
     if (preview) {
       if (op === 'config') return Promise.resolve(previewProfile);
       if (op === 'status') return Promise.resolve(Object.entries(sampleStatus).map(pair => pair.join('=')).join('\n'));
       if (op === 'enable' || op === 'disable') Object.assign(sampleStatus, { enabled: op === 'enable' ? '1' : '0', state: op === 'enable' ? 'running' : 'disabled' });
+      if (op === 'restart') Object.assign(sampleStatus, { state: 'running' });
       if (op === 'save') {
         previewProfile = new TextDecoder().decode(Uint8Array.from(atob(payload), char => char.charCodeAt(0)));
         sampleStatus.global = parseProfile(previewProfile).global;
@@ -427,6 +430,11 @@ if (typeof document !== 'undefined') (() => {
     $('foreground').textContent = name || (status.screen === 'asleep' ? t('paused') : '—');
     $('package').textContent = name && name !== pkg ? pkg || '' : '';
     $('resync').disabled = busy || status.enabled !== '1';
+    const fallback = status.fallback === '1';
+    $('fallback-note').hidden = !fallback;
+    if (fallback) $('fallback-note').textContent = t('rust_fallback');
+    $('restart').hidden = !(status.enabled === '1' && ['stopped', 'starting', 'degraded'].includes(state));
+    $('restart').disabled = busy || status.enabled !== '1';
     const rows = [
       ['state', t(state)], ['backend', status.backend || status.preferred_backend || '—'],
       ['release', t('official')],
@@ -791,6 +799,13 @@ if (typeof document !== 'undefined') (() => {
     catch (error) { notify(error.message || 'failed', true); }
     finally { setBusy(false); }
   }
+  async function runRestart() {
+    if (busy || status.enabled !== '1') return;
+    setBusy(true);
+    try { await exec('restart'); await refreshStatus(); notify('restarted'); }
+    catch (error) { notify(error.message || 'failed', true); }
+    finally { setBusy(false); }
+  }
   function bindDraft(id, key, property = 'value') {
     $(id).addEventListener('input', () => {
       if (!profile) return;
@@ -813,6 +828,7 @@ if (typeof document !== 'undefined') (() => {
     $('discard').onclick = discard;
     $('enabled').onchange = () => changeEnabled($('enabled').checked);
     $('resync').onclick = runResync;
+    $('restart').onclick = runRestart;
     $('refresh').onclick = () => { if (!profile) fetchProfile(); refreshStatus(); };
     $('preferences').onclick = () => $('prefs-dialog').showModal();
     $('add-rule').onclick = () => {

@@ -382,6 +382,14 @@ pre {
   overflow-wrap: anywhere;
 }
 .message[data-error="true"] { background: var(--error-container); color: var(--on-error-container); }
+.notice {
+  margin: 0 0 12px;
+  padding: 12px 16px;
+  border-radius: 16px;
+  background: var(--error-container);
+  color: var(--on-error-container);
+  overflow-wrap: anywhere;
+}
 
 /* Navigation uses a separate selection indicator so every item keeps its touch target. */
 .tabbar {

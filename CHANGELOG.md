@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.1.0 - 未发布
+
+- 顶层自愈：worker 每 5 秒校验 supervisor 身份，失效时拉起新 supervisor 并交接退出；supervisor 启动时接管并驱逐旧 worker 与残留会话。
+- 停用确定性：worker 每周期检查开关，`disable` 后最多 5 秒恢复全局档并退出；`enable` 会校验服务是否真正启动，不再出现"已开启但未运行"。
+- 新增 `restart`（诊断页「重试启动」）与只读 `diag`；重启不改变当前档位。
+- Rust 可用性下限：启动时校验 ELF 架构，不可用或 1 分钟内连续失败 3 次时降级为 Shell 监听；诊断页显示常驻横幅，点「重新检测」可重试 Rust。
+- Rust 二进制改为 16 KB 段对齐，打包脚本强制校验，修复 16 KB 页设备上无法启动的问题。
+- Rust 读取循环：logcat 子进程随 native 退出、每分钟探活、时钟回拨、超长行上报、EPIPE 视为正常退出。
+- 监听器重连退避上限由 32 秒降为 8 秒。
+- supervisor 设置 `oom_score_adj=-1000` 并以 `setsid` 脱离调用方进程组；worker 与监听器保持可回收。
+- 配置损坏时保留 `touch_profile.conf.bad` 并从打包默认值重建，不再卡在无法启动也无法修复的状态。
+- `flock` 不可用时降级为带身份校验的原子目录锁。
+- 诊断页新增后端回退横幅，修正 `rust_failed` 文案。
+
 ## 2.0.0 - 2026-11-23
 
 - 项目更名为 ColorOS Touch；模块 id、安装目录、运行时目录和安装包名同步更改为 `ColorOSTouch`。

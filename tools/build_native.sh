@@ -22,7 +22,9 @@ case "$(uname -s)" in
     *) echo 'Unsupported NDK host' >&2; exit 1 ;;
 esac
 export "$linker_var=$ndk/toolchains/llvm/prebuilt/$host/bin/$launcher"
-export RUSTFLAGS="-C link-arg=--target=${triple}33"
+# 16 KB segment alignment: Android 15+ devices may run a 16 KB page kernel and
+# refuse to exec a 4 KB-aligned ELF. Do not rely on the NDK version default.
+export RUSTFLAGS="-C link-arg=--target=${triple}33 -C link-arg=-Wl,-z,max-page-size=16384"
 cargo build --locked --release --target "$triple" --manifest-path native/Cargo.toml
 
 # x86_64 is only for the emulator harness. Release ZIPs accept arm64 only.

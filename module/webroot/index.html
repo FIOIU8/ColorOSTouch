@@ -66,8 +66,9 @@
 
     <section id="diagnostics" aria-labelledby="diagnostics-title" hidden>
       <div class="page-heading"><h1 id="diagnostics-title" data-i="diagnostics">诊断</h1></div>
+      <p id="fallback-note" class="notice" role="status" hidden></p>
       <dl class="diagnostics info-panel" id="details"></dl>
-      <div class="actions connected"><button id="resync" class="primary" type="button" data-i="resync">重新检测</button><button id="refresh" type="button" data-i="refresh">刷新状态</button></div>
+      <div class="actions connected"><button id="resync" class="primary" type="button" data-i="resync">重新检测</button><button id="restart" type="button" data-i="restart" hidden>重试启动</button><button id="refresh" type="button" data-i="refresh">刷新状态</button></div>
       <div class="log-panel">
         <div class="log-title"><h2 data-i="logs">运行日志</h2><button id="load-logs" class="quiet" type="button" data-i="loadLogs">查看</button><button id="copy-logs" class="quiet" type="button" data-i="copy" disabled>复制</button></div>
         <pre id="log-output" tabindex="0" data-i="logEmpty">日志按需读取</pre>

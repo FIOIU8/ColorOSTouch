@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import struct
 import subprocess
 import zipfile
 
@@ -45,7 +46,24 @@ def verify_arm64(filename):
     binary = filename.read_bytes()
     if not (binary[:6] == b"\x7fELF\x02\x01" and binary[18:20] == b"\xb7\x00" and b"/system/bin/linker64\0" in binary):
         raise ValueError("Rust worker must be an arm64 Android ELF")
+    verify_page_alignment(binary)
     return binary
+
+
+def verify_page_alignment(binary):
+    """Reject 4 KB segments: Android 15+ may run a 16 KB page kernel."""
+    phoff = struct.unpack_from("<Q", binary, 32)[0]
+    phentsize, phnum = struct.unpack_from("<HH", binary, 54)
+    if phentsize < 56:
+        raise ValueError("Rust worker has an invalid program header table")
+    for index in range(phnum):
+        base = phoff + index * phentsize
+        kind = struct.unpack_from("<I", binary, base)[0]
+        align = struct.unpack_from("<Q", binary, base + 48)[0]
+        if kind == 1 and (align < 0x4000 or align & (align - 1)):
+            raise ValueError(
+                f"Rust worker must use 16 KB ELF segment alignment (p_align={align:#x})"
+            )
 
 
 def write_verified_archive(path, items):
