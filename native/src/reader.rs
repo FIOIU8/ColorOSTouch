@@ -201,6 +201,14 @@ where
                 break;
             }
             consumed += line.len();
+            // Report on the line length, not on the buffer length: a complete
+            // line and the newline may arrive in the same read, in which case
+            // the partial buffer never exceeds the limit.
+            if line.len() > MAX_PENDING && !overflow_reported {
+                overflow_reported = true;
+                writeln!(out, "@native-error:line_too_long")?;
+                out.flush()?;
+            }
             let Ok(line) = std::str::from_utf8(&line[..line.len() - 1]) else {
                 continue;
             };
