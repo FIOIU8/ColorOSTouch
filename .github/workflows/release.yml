@@ -72,7 +72,7 @@ jobs:
             '## Git commits' "$commits")
           release_url=$(gh release create "$TAG" "$ASSET" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
-            --title "ColorOS Touch $TAG（正式版）" \
+            --title "ColorOSTouch $TAG" \
             --notes "$notes")
           printf 'Draft release: %s\n\nPackage: `%s`\n\n### Git commits\n\n<pre>\n%s\n</pre>\n' \
             "$release_url" "$(basename "$ASSET")" "$commits" >> "$GITHUB_STEP_SUMMARY"
