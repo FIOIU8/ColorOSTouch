@@ -2,7 +2,7 @@
 # Count what the module actually writes under two event patterns.
 # Run from a fresh /data/local/tmp/coloros-measure.* directory containing module/.
 set -eu
-BASE=${0%/*}
+BASE=$(pwd)
 case "$BASE" in /data/local/tmp/coloros-measure.*) ;; *) echo 'Use a fresh /data/local/tmp/coloros-measure.* directory' >&2; exit 2 ;; esac
 cd "$BASE"
 export COLOROS_RUNTIME_DIR="$BASE/runtime" COLOROS_SHELL=/system/bin/sh

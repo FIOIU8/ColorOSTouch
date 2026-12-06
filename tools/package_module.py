@@ -59,10 +59,20 @@ def verify_page_alignment(binary):
     for index in range(phnum):
         base = phoff + index * phentsize
         kind = struct.unpack_from("<I", binary, base)[0]
+        if kind != 1:
+            continue
+        offset = struct.unpack_from("<Q", binary, base + 8)[0]
+        vaddr = struct.unpack_from("<Q", binary, base + 16)[0]
         align = struct.unpack_from("<Q", binary, base + 48)[0]
-        if kind == 1 and (align < 0x4000 or align & (align - 1)):
+        if align < 0x4000 or align & (align - 1):
             raise ValueError(
                 f"Rust worker must use 16 KB ELF segment alignment (p_align={align:#x})"
+            )
+        # A loader maps PT_LOAD at p_offset % p_align == p_vaddr % p_align.
+        if offset % align != vaddr % align:
+            raise ValueError(
+                "Rust worker has a PT_LOAD segment whose offset and address disagree "
+                f"modulo p_align (p_offset={offset:#x}, p_vaddr={vaddr:#x}, p_align={align:#x})"
             )
 
 

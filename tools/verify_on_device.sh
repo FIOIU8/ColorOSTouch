@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # Run from an isolated, uniquely named adb-pushed directory with no root privileges.
 set -eu
-BASE=${0%/*}
+BASE=$(pwd)
 case "$BASE" in /data/local/tmp/coloros-verify.*) ;; *) echo 'Use a fresh /data/local/tmp/coloros-verify.* directory' >&2; exit 2 ;; esac
 cd "$BASE"
 export COLOROS_RUNTIME_DIR="$BASE/runtime" COLOROS_SHELL=/system/bin/sh

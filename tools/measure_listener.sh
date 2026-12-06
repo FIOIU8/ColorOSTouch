@@ -2,7 +2,7 @@
 # Emulator-side relative measurement for the Shell and Rust listeners.
 # Run from a fresh /data/local/tmp/coloros-measure.* directory containing module/.
 set -eu
-BASE=${0%/*}
+BASE=$(pwd)
 case "$BASE" in /data/local/tmp/coloros-measure.*) ;; *) echo 'Use a fresh /data/local/tmp/coloros-measure.* directory' >&2; exit 2 ;; esac
 cd "$BASE"
 RUNS=${1:-3}

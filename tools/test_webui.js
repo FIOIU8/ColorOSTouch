@@ -228,7 +228,8 @@ async function run() {
     assert.equal(await page.locator('#shortcut-action-0-trigger').evaluate(button => document.activeElement === button), true);
     await page.locator('#shortcut-rate-0-trigger').click();
     await menu.getByRole('option', { name: '125 Hz' }).click();
-    assert.equal(await page.locator('#backend').count(), 0);
+    assert.equal(await page.locator('#backend').count(), 1);
+    assert.equal(await page.locator('#backend').inputValue(), 'shell');
     await page.locator('#advanced summary').click();
     await page.locator('#save').click();
     await page.locator('#save-bar').waitFor({ state: 'hidden' });

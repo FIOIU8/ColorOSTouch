@@ -281,7 +281,12 @@ rust_verify() {
     hex=$(od -An -tx1 -N20 -v "$MODDIR/bin/touch-listener" 2>/dev/null | tr -d ' \n')
     magic=$(printf '%s' "$hex" | cut -c1-8)
     machine=$(printf '%s' "$hex" | cut -c37-40)
-    if [ "$magic" = 7f454c46 ] && [ "$machine" = b700 ]; then
+    if [ "$magic" != 7f454c46 ]; then
+        printf 'elf_invalid\n'
+    elif [ "$machine" = b700 ]; then
+        printf 'ok\n'
+    elif [ "$machine" = 3e00 ] && [ "${COLOROS_NATIVE_ABI_OK:-0}" = 1 ]; then
+        # Test-only: the x86_64 emulator harness runs an x86_64 listener.
         printf 'ok\n'
     else
         printf 'elf_invalid\n'
