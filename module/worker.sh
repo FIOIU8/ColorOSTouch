@@ -297,7 +297,8 @@ set_foreground() {
         [ "$error" != foreground_unknown ] && [ "$error" != apply_failed ] || error=
         apply_target || true
     else
-        target=
+        target=$global_rate
+        if [ -n "$global_rate" ]; then apply_target || true; fi
         case "$error" in ''|foreground_unknown) error=foreground_unknown ;; esac
     fi
     mode=events
@@ -356,7 +357,9 @@ set_screen() {
             confirm_pending=0
             foreground=
             target=$global_rate
-            if [ -n "$last_command" ]; then apply_target || true; fi
+            # Always push the global rate: a previous worker may have left an
+            # app rate behind and this process cannot read the HAL state.
+            apply_target || true
             ;;
         awake|unknown)
             if [ "$previous" != "$screen" ] || [ "${2:-}" = force ]; then sync_foreground; fi
@@ -367,6 +370,7 @@ set_screen() {
 sync_screen() {
     local power
     if power=$(screen_snapshot); then
+        [ "$error" != power_unknown ] || error=
         set_screen "$power" "${1:-}"
     elif [ "$screen" != asleep ]; then
         set_screen unknown "${1:-}"
@@ -374,7 +378,13 @@ sync_screen() {
         # Keep pausing on a temporarily unreadable power service, and retry at the low cadence.
         if [ "$error" != apply_failed ]; then error=power_unknown; fi
     fi
-    next_power=$((SECONDS + 60))
+    # A verified awake+asleep event pair means the stream can be trusted while
+    # paused; do not re-arm the 60 s power poll after resync/reload.
+    if [ "$screen" = asleep ] && [ "$seen_awake:$seen_asleep" = 1:1 ]; then
+        next_power=0
+    else
+        next_power=$((SECONDS + 60))
+    fi
 }
 
 finish_worker() {
@@ -383,9 +393,10 @@ finish_worker() {
     # the global rate, otherwise the HAL would flicker between two values.
     if [ "${stopping:-0}" = 0 ] && [ "${handoff:-0}" = 0 ]; then
         stopping=1
-        if [ -n "$last_command" ]; then
-            target=$global_rate
-            if ! apply_target; then log_message error=restore_failed; printf 'error=restore_failed\n' > "$RUN/stop.status"; fi
+        target=$global_rate
+        if ! apply_target; then
+            log_message error=restore_failed
+            printf 'error=restore_failed\n' > "$RUN/stop.status"
         fi
     fi
     worker_publish
