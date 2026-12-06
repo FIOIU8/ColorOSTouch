@@ -48,6 +48,18 @@ fn wait_readable(fd: RawFd, timeout: i32) -> io::Result<bool> {
     }
 }
 
+/// A SIGSTOPped logcat still returns `Ok(None)` from `try_wait`, but it will
+/// never write again. `/proc/<pid>/stat` exposes the stopped state (`T`/`t`).
+fn process_stopped(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some((_, rest)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    matches!(rest.split_whitespace().next(), Some("T" | "t"))
+}
+
 /// The worker records the wrapper shell as the listener identity. If that shell
 /// dies, ask the kernel to terminate this process too, so no orphan keeps
 /// writing events into the session.
@@ -116,7 +128,8 @@ pub fn listen() -> io::Result<()> {
         return Err(io::Error::other("native listener started without a pipe"));
     };
     let result = {
-        let mut alive = || !matches!(child.try_wait(), Ok(Some(_)));
+        let child_pid = child.id();
+        let mut alive = || !matches!(child.try_wait(), Ok(Some(_))) && !process_stopped(child_pid);
         forward(reader, io::stdout().lock(), cutoff, &mut alive)
     };
     let _ = child.kill();
@@ -139,6 +152,7 @@ where
     let mut chunk = [0_u8; 8192];
     let mut merger = Merger::new();
     let mut last_stamp: Option<Duration> = None;
+    let mut dropped_stamp: Option<Duration> = None;
     let mut overflow_reported = false;
     let mut next_health = Instant::now() + HEALTH_INTERVAL;
     writeln!(out, "@ready")?;
@@ -222,11 +236,23 @@ where
                 if stamp + CLOCK_TOLERANCE < previous {
                     cutoff = stamp.saturating_sub(Duration::from_secs(1));
                     last_stamp = Some(stamp);
+                    dropped_stamp = None;
                 }
             }
             if stamp <= cutoff {
-                continue;
+                // A single old line is the logcat -T 1 replay. Two increasing
+                // lines that are still behind the cutoff mean the clock moved
+                // backwards before any line was accepted.
+                let rebase = dropped_stamp
+                    .is_some_and(|previous| stamp >= previous && stamp + CLOCK_TOLERANCE < cutoff);
+                if rebase {
+                    cutoff = stamp.saturating_sub(Duration::from_secs(1));
+                } else {
+                    dropped_stamp = Some(stamp);
+                    continue;
+                }
             }
+            dropped_stamp = None;
             if last_stamp.is_none_or(|previous| stamp > previous) {
                 last_stamp = Some(stamp);
             }
@@ -395,6 +421,48 @@ mod tests {
     }
 
     #[test]
+    fn clock_rollback_before_first_event_keeps_events() {
+        let (mut writer, sink, handle) = spawn_forward_with(Duration::from_secs(12));
+        writer
+            .write_all(b"5.000 1 1 I wm_set_resumed_activity: [0,one.app/.Main,resume]\n")
+            .unwrap();
+        writer
+            .write_all(b"5.100 1 1 I wm_set_resumed_activity: [0,two.app/.Main,resume]\n")
+            .unwrap();
+        thread::sleep(Duration::from_millis(400));
+        drop(writer);
+        handle.join().unwrap().unwrap();
+        let records = sink.records();
+        assert!(
+            records.iter().any(|(_, line)| line == "@app:two.app"),
+            "a second line behind the cutoff must re-base it: {records:?}"
+        );
+    }
+
+    #[test]
+    fn one_historical_replay_is_still_dropped() {
+        let (mut writer, sink, handle) = spawn_forward_with(Duration::from_secs(12));
+        writer
+            .write_all(b"5.000 1 1 I wm_set_resumed_activity: [0,one.app/.Main,resume]\n")
+            .unwrap();
+        writer
+            .write_all(b"12.500 1 1 I wm_set_resumed_activity: [0,two.app/.Main,resume]\n")
+            .unwrap();
+        thread::sleep(Duration::from_millis(400));
+        drop(writer);
+        handle.join().unwrap().unwrap();
+        let records = sink.records();
+        assert!(
+            !records.iter().any(|(_, line)| line == "@app:one.app"),
+            "the single -T 1 replay must stay dropped: {records:?}"
+        );
+        assert!(
+            records.iter().any(|(_, line)| line == "@app:two.app"),
+            "{records:?}"
+        );
+    }
+
+    #[test]
     fn oversized_line_is_reported_once() {
         let (mut writer, sink, handle) = spawn_forward();
         // A real overlong logcat line still ends with a newline; the following
@@ -417,5 +485,28 @@ mod tests {
             records.iter().any(|(_, line)| line == "@app:one.app"),
             "{records:?}"
         );
+    }
+
+    #[test]
+    fn stopped_child_is_detected() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        assert!(!process_stopped(pid));
+        let status = Command::new("kill")
+            .args(["-STOP", &pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut stopped = false;
+        for _ in 0..100 {
+            if process_stopped(pid) {
+                stopped = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(stopped, "SIGSTOPped child must be reported as not alive");
     }
 }

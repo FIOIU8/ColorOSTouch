@@ -111,6 +111,13 @@ proc_start() {
     case "$1" in Z|X|x) return 1 ;; esac
     [ -n "${20}" ] && printf '%s\n' "${20}"
 }
+proc_stopped() {
+    case "$1" in ''|*[!0-9]*|0) return 1 ;; esac
+    local stat
+    IFS= read -r stat 2>/dev/null < "/proc/$1/stat" || return 1
+    set -- ${stat##*) }
+    case "$1" in T|t) return 0 ;; *) return 1 ;; esac
+}
 boot_id() { IFS= read -r boot < /proc/sys/kernel/random/boot_id && printf '%s\n' "$boot"; }
 identity_matches() { [ -n "$2" ] && [ "$(proc_start "$1")" = "$2" ]; }
 read_owner() {

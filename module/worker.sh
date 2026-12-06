@@ -148,10 +148,9 @@ listener_main() {
 }
 
 shell_listener() {
-    local cutoff cutoff_seconds cutoff_ms line stamp second fraction pending= started=0 remaining timeout uptime
+    local cutoff line stamp second fraction pending= started=0 remaining timeout uptime dropped= stamp_ms
     cutoff=$(date +%s%3N 2>/dev/null)
     case "$cutoff" in ''|*[!0-9]*) cutoff="$(clock)999" ;; esac
-    cutoff_seconds=${cutoff%???}; cutoff_ms=${cutoff#"$cutoff_seconds"}
     rm -f "$SESSION/raw"
     mkfifo "$SESSION/raw" || return 1
     "$SH" "$MODDIR/service.sh" --logcat "$SESSION" > "$SESSION/raw" &
@@ -181,9 +180,22 @@ shell_listener() {
         case "$second:$fraction" in :*|*:|*[!0-9:]*) continue ;; esac
         fraction="${fraction}000"
         fraction=${fraction%${fraction#???}}
-        if [ "$second" -lt "$cutoff_seconds" ] || { [ "$second" -eq "$cutoff_seconds" ] && [ "$fraction" -le "$cutoff_ms" ]; }; then
-            continue
+        fraction=${fraction#"${fraction%%[!0]*}"}
+        [ -n "$fraction" ] || fraction=0
+        stamp_ms=$((second * 1000 + fraction))
+        if [ "$stamp_ms" -le "$cutoff" ]; then
+            # One old line is the -T 1 replay. Two increasing lines that are
+            # still far behind mean the wall clock moved backwards.
+            if [ -n "$dropped" ] && [ "$stamp_ms" -ge "$dropped" ] &&
+                [ "$((stamp_ms + 5000))" -lt "$cutoff" ]; then
+                cutoff=$((stamp_ms - 1000))
+                dropped=
+            else
+                if [ -z "$dropped" ] || [ "$stamp_ms" -gt "$dropped" ]; then dropped=$stamp_ms; fi
+                continue
+            fi
         fi
+        dropped=
         classify_event "$line" || continue
         if [ -z "$pending" ]; then monotonic_cs; started=$uptime; fi
         case "$event" in
@@ -619,7 +631,18 @@ worker_main() {
                 worker_publish
             elif [ "$stream_ready" = 1 ]; then
                 # A connected FIFO can hide listener death, so probe even while paused.
-                next_probe=$((SECONDS + 5))
+                if IFS=' ' read -r logger_pid logger_start < "$SESSION/logger" 2>/dev/null &&
+                    identity_matches "$logger_pid" "$logger_start" && proc_stopped "$logger_pid"; then
+                    # SIGSTOPped logcat still looks alive to try_wait; restart the tree.
+                    log_message "error=event_stream_lost reason=logcat_stopped backend=$backend"
+                    stop_listener
+                    stream_error=event_stream_lost
+                    next_retry=0
+                    sync_screen force
+                    worker_publish
+                else
+                    next_probe=$((SECONDS + 5))
+                fi
             fi
         fi
         if [ "$listening" = 1 ] && [ "$stream_ready" = 0 ] && [ "$next_probe" -le "$SECONDS" ]; then
