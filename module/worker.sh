@@ -101,11 +101,12 @@ retire_listener() {
         done
         if identity_matches "$pid" "$start"; then kill -TERM "$pid" 2>/dev/null || true; fi
     fi
-    rm -f "$SESSION/logger" "$SESSION/logger.tmp" "$SESSION/listener" "$SESSION/raw"
+    rm -f "$SESSION/logger" "$SESSION/logger.tmp" "$SESSION/listener" "$SESSION/listener.tmp" "$SESSION/raw"
 }
 
 record_listener() {
-    printf '%s %s\n' "$$" "$(proc_start "$$")" > "$SESSION/listener"
+    printf '%s %s\n' "$$" "$(proc_start "$$")" > "$SESSION/listener.tmp" &&
+        mv -f "$SESSION/listener.tmp" "$SESSION/listener"
 }
 
 # Retire the listener and reap its wrapper so a backend switch does not leave a

@@ -135,8 +135,9 @@ module_description() {
     local ksud
     ksud=$(command -v ksud) || ksud=/data/adb/ksud
     [ -x "$ksud" ] || return 0
-    KSU_MODULE=ColorOSTouch limited "$ksud" module config set --temp override.description \
-        "ColorOS Touch · $1" >/dev/null 2>&1 || true
+    export KSU_MODULE=ColorOSTouch
+    limited "$ksud" module config set --temp override.description \
+        "ColorOS Touch · $1" 8>&- >/dev/null 2>&1 || true
 }
 # The listener preference lives in the profile so the WebUI can change it without
 # reinstalling. Read only the header, and never fork just for a status line.
@@ -175,17 +176,17 @@ wait_for_service() {
     # Wait until a worker is actually alive, not just a supervisor PID. A rapid
     # disable/enable can catch the previous supervisor while it is shutting down,
     # so retry the start after it disappears.
-    local tick=0 pid start
-    while [ "$tick" -lt 32 ]; do
-        if read_owner && [ -r "$SESSION/status" ]; then
-            pid= start=
+    local tick=0 pid start state
+    while [ "$tick" -lt 48 ]; do
+        if [ ! -f "$RUN/stopping" ] && read_owner && [ -r "$SESSION/status" ]; then
+            pid= start= state=
             while IFS='=' read -r key value; do
-                case "$key" in pid) pid=$value ;; start) start=$value ;; esac
+                case "$key" in pid) pid=$value ;; start) start=$value ;; state) state=$value ;; esac
             done < "$SESSION/status"
-            identity_matches "$pid" "$start" && return 0
+            [ "$state" != stopping ] && identity_matches "$pid" "$start" && return 0
         fi
         case "$tick" in
-            4|12|20|28) start_service ;;
+            4|12|20|28|36|44) start_service ;;
         esac
         sleep 0.25
         tick=$((tick + 1))
@@ -208,13 +209,13 @@ request_control() {
 }
 
 start_service() {
-    read_owner && return 0
+    read_owner && [ ! -f "$RUN/stopping" ] && return 0
     # Detach from the caller's session: a manager that cleans up the boot or
     # control process group must not take the supervisor with it.
     if command -v setsid >/dev/null 2>&1; then
-        setsid "$SH" "$MODDIR/service.sh" --supervise 9>&- </dev/null >/dev/null 2>&1 &
+        setsid "$SH" "$MODDIR/service.sh" --supervise 3>&- 9>&- </dev/null >/dev/null 2>&1 &
     else
-        nohup "$SH" "$MODDIR/service.sh" --supervise 9>&- </dev/null >/dev/null 2>&1 &
+        nohup "$SH" "$MODDIR/service.sh" --supervise 3>&- 9>&- </dev/null >/dev/null 2>&1 &
     fi
 }
 
@@ -339,6 +340,8 @@ supervise() {
         127) printf 'error=lock_unavailable\n' > "$RUN/boot.error"; return 1 ;;
         *) return 0 ;;
     esac
+    # We own the service lock now: any previous supervisor has finished.
+    rm -f "$RUN/stopping"
     trap 'supervisor_cleanup' EXIT
     # Keep the supervisor out of the OOM killer's candidate set. The worker and
     # listener stay reclaimable so a runaway child is killed and restarted.
@@ -393,6 +396,8 @@ supervise() {
 
 supervisor_cleanup() {
     trap '' HUP INT TERM
+    # Keep enable/restart from trusting this tree while it is being torn down.
+    [ -z "${SESSION:-}" ] || : > "$RUN/stopping"
     [ -z "${supervisor_sleep:-}" ] || kill "$supervisor_sleep" 2>/dev/null || true
     if [ -n "${supervisor_worker:-}" ]; then
         kill -TERM "$supervisor_worker" 2>/dev/null || true
@@ -403,8 +408,14 @@ supervisor_cleanup() {
         if proc_start "$supervisor_worker" >/dev/null; then kill -KILL "$supervisor_worker" 2>/dev/null || true; fi
     fi
     if [ -n "${SESSION:-}" ]; then
+        local owner_pid owner_start owner_boot
+        if IFS=' ' read -r owner_pid owner_start owner_boot 2>/dev/null < "$RUN/owner" &&
+            [ "$owner_pid" = "$$" ] && [ "$owner_boot" = "$(boot_id)" ] &&
+            identity_matches "$owner_pid" "$owner_start"; then
+            rm -f "$RUN/owner"
+        fi
         retire_listener
-        rm -f "$RUN/owner" "$SESSION/inbox" "$SESSION/status" "$SESSION/status.tmp" \
+        rm -f "$SESSION/inbox" "$SESSION/status" "$SESSION/status.tmp" \
             "$SESSION/supervisor.error" "$SESSION/owner" "$SESSION/raw" "$SESSION/boot"
         rmdir "$SESSION" 2>/dev/null || true
     fi
@@ -432,11 +443,17 @@ case "${1:-}" in
     enable)
         lock_control
         ensure_profile || fail config_invalid
+        previous_enabled=0
+        enabled && previous_enabled=1
         set_enabled 1 || fail enable_failed
         start_service
         # Report a start that never produced a verifiable supervisor instead of
-        # leaving the switch on with nothing running.
-        wait_for_service || fail enable_failed
+        # leaving the switch on with nothing running. Restore the previous
+        # switch state when the wait gave up.
+        if ! wait_for_service; then
+            set_enabled "$previous_enabled" || true
+            fail enable_failed
+        fi
         ;;
     disable)
         lock_control
@@ -450,6 +467,24 @@ case "${1:-}" in
         else
             log_message "error=disable_owner_missing"
         fi
+        # A SIGSTOPped worker cannot see the flag or @stop. Resume what we can,
+        # bound the wait, and report failure instead of claiming success while
+        # the tree is still alive.
+        tick=0
+        while [ "$tick" -lt 60 ] && read_owner; do
+            kill -CONT "$owner_pid" 2>/dev/null || true
+            disable_pid= disable_start=
+            if [ -r "$SESSION/status" ]; then
+                while IFS='=' read -r key value; do
+                    case "$key" in pid) disable_pid=$value ;; start) disable_start=$value ;; esac
+                done < "$SESSION/status"
+                identity_matches "$disable_pid" "$disable_start" && kill -CONT "$disable_pid" 2>/dev/null || true
+            fi
+            [ "$tick" -lt 20 ] || kill -TERM "$owner_pid" 2>/dev/null || true
+            sleep 0.25
+            tick=$((tick + 1))
+        done
+        read_owner && fail disable_pending
         ;;
     restart)
         lock_control
@@ -480,10 +515,15 @@ case "${1:-}" in
             fail restart_failed
         fi
         # No verifiable worker: replace the whole tree.
+        restart_owner= restart_owner_start=
         if read_owner; then
-            identity_matches "$owner_pid" "$owner_start" && kill -TERM "$owner_pid" 2>/dev/null || true
+            restart_owner=$owner_pid
+            restart_owner_start=$owner_start
+            kill -TERM "$restart_owner" 2>/dev/null || true
             tick=0
-            while read_owner && [ "$tick" -lt 40 ]; do
+            # Cleanup can block on a slow HAL restore; wait for this exact
+            # supervisor, not just for any owner file to disappear.
+            while identity_matches "$restart_owner" "$restart_owner_start" && [ "$tick" -lt 150 ]; do
                 sleep 0.1
                 tick=$((tick + 1))
             done

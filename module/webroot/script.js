@@ -68,6 +68,9 @@ if (typeof document !== 'undefined') (() => {
   const manager = window.ksu || window.magisk;
   const preview = !manager?.exec;
   const packagePattern = /^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+$/;
+  // Control operations can wait on worker cleanup; keep the UI timeout above
+  // the server-side worst case instead of reporting a false failure.
+  const execTimeout = { restart: 30000, enable: 20000, disable: 20000, save: 20000, resync: 20000 };
   const zh = {
     overview:'概览', rules:'规则', diagnostics:'诊断', preferences:'界面设置', theme:'主题', language:'语言', system:'系统', light:'浅色', dark:'深色', done:'完成', nav:'主导航',
     applied:'最近成功下发', enable:'启用触控优化', target:'目标档', global:'全局档', foreground:'前台应用', search:'搜索应用或包名', addRule:'新增规则', advanced:'高级设置',
@@ -138,7 +141,7 @@ if (typeof document !== 'undefined') (() => {
         if (error) reject(error); else resolve(result || '');
       };
       window[callback] = (code, stdout, stderr) => finish(Number(code) === 0 ? null : new Error((stderr || '').trim() || 'failed'), stdout);
-      timeout = setTimeout(() => finish(new Error('failed')), 12000);
+      timeout = setTimeout(() => finish(new Error('failed')), execTimeout[op] || 12000);
       try {
         if (window.ksu) window.ksu.exec(command, '{}', callback);
         else window.magisk.exec(command, callback);
