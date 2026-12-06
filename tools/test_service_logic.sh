@@ -71,25 +71,28 @@ lock_case() {
         wait
     done
     check lock-no-overlap no "$([ -s "$COLOROS_RUNTIME_DIR/overlaps" ] && echo yes || echo no)"
+    # A dead contender is ignored; its entry does not have to be reclaimed.
     bash -c '
         eval "$(cat "$PREFIX")"
         lock_ready() { return 1; }
         boot_id() { echo testboot; }
         mkdir -p "$RUN/test.lock.d"
-        printf "999999 123 testboot\n" > "$RUN/test.lock.d/owner"
+        printf "999999 123 testboot\n" > "$RUN/test.lock.d/000000000000.0000001"
         lock_acquire test 9 || exit 2
         lock_release test
-        [ ! -d "$RUN/test.lock.d" ] || exit 3
+        [ -f "$RUN/test.lock.d/000000000000.0000001" ] || exit 3
+        [ "$(ls "$RUN/test.lock.d" | wc -l)" -eq 1 ] || exit 4
     ' self
-    check lock-reclaim 0 $?
+    check lock-dead-entry 0 $?
+    # Release never removes another process entry.
     bash -c '
         eval "$(cat "$PREFIX")"
         lock_ready() { return 1; }
         boot_id() { echo testboot; }
         mkdir -p "$RUN/test.lock.d"
-        printf "999999 123 testboot\n" > "$RUN/test.lock.d/owner"
+        printf "999999 123 testboot\n" > "$RUN/test.lock.d/000000000000.0000001"
         lock_release test
-        [ -d "$RUN/test.lock.d" ] || exit 3
+        [ -f "$RUN/test.lock.d/000000000000.0000001" ] || exit 3
         rm -rf "$RUN/test.lock.d"
     ' self
     check lock-release-identity 0 $?

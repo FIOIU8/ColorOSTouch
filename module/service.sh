@@ -35,70 +35,63 @@ lock_ready() {
     command -v flock >/dev/null 2>&1 && return 0
     [ -x /data/adb/ksu/bin/busybox ] || [ -x /data/adb/magisk/busybox ]
 }
-# flock when available; otherwise an atomic mkdir lease with the same identity
-# checks. A lease left by a dead process is reclaimed under a short-lived
-# mutex, and a missing owner is given a grace period instead of being trusted.
-lock_owner_alive() {
-    local pid start boot
-    IFS=' ' read -r pid start boot 2>/dev/null < "$1/owner" || return 1
-    [ "$boot" = "$(boot_id)" ] && identity_matches "$pid" "$start"
-}
-lock_reclaim() {
-    local name=$1 dir reclaim age
-    dir=$RUN/$name.lock.d
-    reclaim=$RUN/$name.reclaim
-    if ! mkdir "$reclaim" 2>/dev/null; then
-        # Only a reclaimer that died inside the mutex can leave it behind.
-        age=$(( $(clock) - $(stat -c %Y "$reclaim" 2>/dev/null || clock) ))
-        [ "$age" -ge 30 ] || return 1
-        rm -rf "$reclaim"
-        mkdir "$reclaim" 2>/dev/null || return 1
+# flock when available; otherwise a ticket directory: every contender publishes
+# a complete, uniquely named entry and the smallest live ticket wins. A dead
+# winner is simply ignored, so nothing has to be reclaimed.
+lock_ticket() {
+    local raw seconds fraction
+    if IFS=' ' read -r raw ignored < /proc/uptime; then
+        seconds=${raw%%.*}; fraction=${raw#*.}
+        fraction="${fraction}00"
+        fraction=${fraction%${fraction#??}}
+        fraction=${fraction#"${fraction%%[!0]*}"}
+        [ -n "$fraction" ] || fraction=0
+    else
+        seconds=$(clock); fraction=0
     fi
-    if lock_owner_alive "$dir"; then
-        rmdir "$reclaim" 2>/dev/null || true
-        return 1
-    fi
-    rm -rf "$dir"
-    rmdir "$reclaim" 2>/dev/null || true
-    return 0
+    printf '%012d.%07d' "$((seconds * 100 + fraction))" "$$"
 }
 lock_acquire() {
-    local name=$1 fd=$2 attempt=0 missing=0 start
+    local name=$1 fd=$2 dir ticket entry other pid start boot winner
     if lock_ready; then
         eval "exec $fd> \"\$RUN/$name.lock\""
         eval "lock_tool -n 0 <&$fd"
         return
     fi
-    while [ "$attempt" -lt 50 ]; do
-        attempt=$((attempt + 1))
-        if mkdir "$RUN/$name.lock.d" 2>/dev/null; then
-            start=$(proc_start "$$") || return 127
-            printf '%s %s %s\n' "$$" "$start" "$(boot_id)" > "$RUN/$name.lock.d/owner" || return 127
-            return 0
-        fi
-        if [ -f "$RUN/$name.lock.d/owner" ]; then
-            missing=0
-            lock_owner_alive "$RUN/$name.lock.d" && return 1
-            lock_reclaim "$name" && continue
-            return 1
-        fi
-        missing=$((missing + 1))
-        if [ "$missing" -ge 10 ]; then
-            lock_reclaim "$name" && { missing=0; continue; }
-            return 1
-        fi
-        sleep 0.1
+    dir=$RUN/$name.lock.d
+    mkdir -p "$dir" || return 1
+    ticket=$(lock_ticket) || return 127
+    entry=$dir/$ticket
+    printf '%s %s %s\n' "$$" "$(proc_start "$$")" "$(boot_id)" > "$entry.tmp" || return 127
+    mv -f "$entry.tmp" "$entry" || return 127
+    # The later contender always sees an earlier entry, so at most one wins.
+    for other in $(ls "$dir" | sort); do
+        case "$other" in *.tmp) continue ;; esac
+        [ -f "$dir/$other" ] || continue
+        IFS=' ' read -r pid start boot 2>/dev/null < "$dir/$other" || continue
+        [ "$boot" = "$(boot_id)" ] && identity_matches "$pid" "$start" || continue
+        winner=$other
+        break
     done
+    if [ "$winner" = "$ticket" ]; then
+        return 0
+    fi
+    rm -f "$entry"
     return 1
 }
 lock_release() {
-    local name=$1 dir pid start boot
+    local name=$1 dir entry pid start boot
     lock_ready && return 0
     dir=$RUN/$name.lock.d
-    IFS=' ' read -r pid start boot 2>/dev/null < "$dir/owner" || return 0
-    if [ "$pid" = "$$" ] && [ "$boot" = "$(boot_id)" ] && identity_matches "$pid" "$start"; then
-        rm -rf "$dir"
-    fi
+    # set -f is active: list through ls instead of a glob.
+    for entry in $(ls "$dir" 2>/dev/null); do
+        entry=$dir/$entry
+        [ -f "$entry" ] || continue
+        IFS=' ' read -r pid start boot 2>/dev/null < "$entry" || continue
+        if [ "$pid" = "$$" ] && [ "$boot" = "$(boot_id)" ] && identity_matches "$pid" "$start"; then
+            rm -f "$entry"
+        fi
+    done
 }
 clock() { date +%s; }
 
