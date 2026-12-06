@@ -27,6 +27,38 @@ function rewriteEntries(text, entries) {
   return lines.join('\n');
 }
 
+function rewriteMonitor(text, entries, apps) {
+  const wanted = new Map(entries);
+  const source = text ? text.split('\n') : [];
+  const last = new Map();
+  const keyFor = line => line.trimStart().startsWith('#') || !line.includes('=') ? null : line.split('=', 1)[0];
+  source.forEach((line, index) => {
+    const key = keyFor(line);
+    if (key && (wanted.has(key) || key === 'fallback_app')) last.set(key, index);
+  });
+  const lines = [];
+  const missing = new Map(wanted);
+  let appSlot = last.has('fallback_app');
+  let appsWritten = false;
+  source.forEach((line, index) => {
+    const key = keyFor(line);
+    if (key === 'fallback_app') {
+      if (appSlot && !appsWritten) { lines.push(...apps.map(app => `fallback_app=${app}`)); appsWritten = true; }
+      return;
+    }
+    if (key && wanted.has(key)) {
+      if (last.get(key) !== index) return;
+      lines.push(`${key}=${wanted.get(key)}`);
+      missing.delete(key);
+      return;
+    }
+    lines.push(line);
+  });
+  for (const [key, value] of missing) lines.push(`${key}=${value}`);
+  if (!appsWritten) lines.push(...apps.map(app => `fallback_app=${app}`));
+  return lines.join('\n');
+}
+
 function parseProfile(text) {
   const source = text.replace(/\r\n/g, '\n').replace(/\n$/, '');
   const sections = Object.create(null);
@@ -40,9 +72,12 @@ function parseProfile(text) {
   const global = rules.global_sample_rate;
   delete rules.global_sample_rate;
   const monitor = parseFields(sections.monitor);
+  // Everything between the backend line and [rules]: comments and blank lines.
+  const header = source.slice(0, markers[0].index).split('\n').slice(2);
+  if (header.length) header.pop();
   return {
     global, rules: new Map(Object.entries(rules)), rates: sections.rates,
-    names: new Map(Object.entries(parseFields(sections.names))), sections,
+    names: new Map(Object.entries(parseFields(sections.names))), sections, header,
     fallback: monitor.fallback_enabled === '1', interval: monitor.poll_interval || '3',
     watch: sections.monitor.split('\n').filter(line => line.startsWith('fallback_app=')).map(line => line.slice(13)).join('\n'),
     backend: parseFields(source.slice(0, markers[0].index)).backend || 'shell',
@@ -52,14 +87,24 @@ function parseProfile(text) {
 function serializeProfile(draft) {
   const rules = rewriteEntries(draft.sections.rules, [['global_sample_rate', draft.global], ...draft.rules]);
   const names = rewriteEntries(draft.sections.names, draft.names);
-  const monitor = [
-    `fallback_enabled=${draft.fallback ? '1' : '0'}`, `poll_interval=${draft.interval}`, 'fallback_method=polling',
-    ...new Set(draft.watch.split('\n').map(line => line.trim()).filter(Boolean)),
-  ].map((line, index) => index < 3 ? line : `fallback_app=${line}`).join('\n');
-  return `schema=1\nbackend=${draft.backend}\n[rules]\n${rules}\n[rates]\n${draft.rates}\n[monitor]\n${monitor}\n[names]\n${names}\n`;
+  const monitor = rewriteMonitor(draft.sections.monitor, [
+    ['fallback_enabled', draft.fallback ? '1' : '0'], ['poll_interval', draft.interval], ['fallback_method', 'polling'],
+  ], [...new Set(draft.watch.split('\n').map(line => line.trim()).filter(Boolean))]);
+  const header = draft.header?.length ? `${draft.header.join('\n')}\n` : '';
+  return `schema=1\nbackend=${draft.backend}\n${header}[rules]\n${rules}\n[rates]\n${draft.rates}\n[monitor]\n${monitor}\n[names]\n${names}\n`;
 }
 
-if (typeof module !== 'undefined' && module.exports) module.exports = { parseFields, rewriteEntries, parseProfile, serializeProfile };
+function mergeRuleNames(draft, labels) {
+  let changed = false;
+  for (const [pkg, name] of labels) {
+    if (!draft.rules.has(pkg) || draft.names.get(pkg)) continue;
+    draft.names.set(pkg, name);
+    changed = true;
+  }
+  return changed;
+}
+
+if (typeof module !== 'undefined' && module.exports) module.exports = { parseFields, rewriteEntries, rewriteMonitor, parseProfile, serializeProfile, mergeRuleNames };
 
 if (typeof document !== 'undefined') (() => {
   'use strict';
@@ -531,6 +576,12 @@ if (typeof document !== 'undefined') (() => {
           }
         }
       }
+      // Rule labels are persisted with the next explicit save, never by a
+      // background write. While a draft is already dirty, merge into it so the
+      // user's save carries the names; while clean, keep the baseline in sync
+      // so loading labels alone does not raise the save bar.
+      const clean = !dirty();
+      if (profile && mergeRuleNames(profile, packages) && clean) original = serializeProfile(profile);
       renderRules();
       renderStatus();
     } catch { /* Package labels are optional. */ }
