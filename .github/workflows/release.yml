@@ -23,8 +23,11 @@ jobs:
 
       - name: Check module scripts
         run: |
-          for script in module/*.sh; do sh -n "$script"; done
+          for script in module/*.sh tools/*.sh; do sh -n "$script"; done
+          node --check module/webroot/script.js
           node --test tools/test_rate_layout.js
+          bash tools/test_service_logic.sh
+          python3 -m py_compile tools/package_module.py
           cargo fmt --manifest-path native/Cargo.toml -- --check
           cargo clippy --locked --all-targets --manifest-path native/Cargo.toml -- -D warnings
           cargo test --locked --manifest-path native/Cargo.toml

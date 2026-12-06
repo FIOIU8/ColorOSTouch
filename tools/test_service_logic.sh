@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# Host-side logic tests for the module shell runtime.
+# Needs only a POSIX-ish bash with /proc; runs on Linux CI and Git Bash.
+# Device-only behaviour (real logcat, mksh, HAL) is covered by verify_on_device.sh.
+set -u
+repo=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+prefix=$work/prefix.sh
+awk '/^case /{exit}{print}' "$repo/module/service.sh" > "$prefix"
+export PREFIX="$prefix"
+cd "$repo/module" || exit 1
+
+fail=0
+pass=0
+check() { # name expected actual
+    if [ "$2" = "$3" ]; then pass=$((pass + 1)); printf 'ok   %s\n' "$1";
+    else fail=$((fail + 1)); printf 'FAIL %s: expected [%s] got [%s]\n' "$1" "$2" "$3"; fi
+}
+run_prefix() { # shell body
+    ( cd "$repo/module" && bash -c "eval \"\$(cat \"\$PREFIX\")\"; $1" self )
+}
+
+# 1. Upgrade migration: newest source wins, legacy fills gaps, package defaults stay.
+upgrade_case() {
+    local root=$1
+    mkdir -p "$root/modules/ColorOSTouch" "$root/modules/ColorOSDynamic" "$root/modpath"
+    printf 'id=ColorOSDynamic\n' > "$root/modules/ColorOSDynamic/module.prop"
+    : > "$root/modpath/service.sh"; : > "$root/modpath/uninstall.sh"
+    printf 'default-flag\n' > "$root/modpath/touch_enabled.flag"
+    printf 'current-profile\n' > "$root/modules/ColorOSTouch/touch_profile.conf"
+    printf 'current-rate\n' > "$root/modules/ColorOSTouch/rate_code.conf"
+    printf 'legacy-opt\n' > "$root/modules/ColorOSDynamic/touch_opt.conf"
+    printf 'legacy-rate\n' > "$root/modules/ColorOSDynamic/rate_code.conf"
+    sed -e "s#/data/adb/modules/ColorOSTouch#$root/modules/ColorOSTouch#g" \
+        -e "s#/data/adb/modules/ColorOSDynamic#$root/modules/ColorOSDynamic#g" \
+        "$repo/module/customize.sh" > "$root/customize.sh"
+    (
+        abort() { return 1; }
+        ui_print() { :; }
+        MODPATH=$root/modpath
+        . "$root/customize.sh"
+    )
+    check upgrade-profile current-profile "$(cat "$root/modpath/touch_profile.conf")"
+    check upgrade-rate    current-rate    "$(cat "$root/modpath/rate_code.conf")"
+    check upgrade-gap     legacy-opt      "$(cat "$root/modpath/touch_opt.conf")"
+    check upgrade-default default-flag    "$(cat "$root/modpath/touch_enabled.flag")"
+    check upgrade-retire  yes             "$([ -f "$root/modules/ColorOSDynamic/remove" ] && echo yes || echo no)"
+}
+upgrade_case "$work/upgrade"
+
+# 2. mkdir lease (force the no-flock path): mutual exclusion, reclaim, release.
+lock_case() {
+    export COLOROS_RUNTIME_DIR=$work/runtime
+    mkdir -p "$COLOROS_RUNTIME_DIR"
+    for round in 1 2 3 4 5; do
+        for i in 1 2 3 4 5 6 7 8; do
+            bash -c '
+                eval "$(cat "$PREFIX")"
+                lock_ready() { return 1; }
+                boot_id() { echo testboot; }
+                lock_acquire test 9 || exit 2
+                holder=$(cat "$RUN/holder" 2>/dev/null)
+                [ -z "$holder" ] || printf "OVERLAP %s %s\n" "$holder" "$$" >> "$RUN/overlaps"
+                printf "%s\n" "$$" > "$RUN/holder"
+                sleep 0.05
+                : > "$RUN/holder"
+                lock_release test
+            ' self &
+        done
+        wait
+    done
+    check lock-no-overlap no "$([ -s "$COLOROS_RUNTIME_DIR/overlaps" ] && echo yes || echo no)"
+    bash -c '
+        eval "$(cat "$PREFIX")"
+        lock_ready() { return 1; }
+        boot_id() { echo testboot; }
+        mkdir -p "$RUN/test.lock.d"
+        printf "999999 123 testboot\n" > "$RUN/test.lock.d/owner"
+        lock_acquire test 9 || exit 2
+        lock_release test
+        [ ! -d "$RUN/test.lock.d" ] || exit 3
+    ' self
+    check lock-reclaim 0 $?
+    bash -c '
+        eval "$(cat "$PREFIX")"
+        lock_ready() { return 1; }
+        boot_id() { echo testboot; }
+        mkdir -p "$RUN/test.lock.d"
+        printf "999999 123 testboot\n" > "$RUN/test.lock.d/owner"
+        lock_release test
+        [ -d "$RUN/test.lock.d" ] || exit 3
+        rm -rf "$RUN/test.lock.d"
+    ' self
+    check lock-release-identity 0 $?
+    bash -c '
+        eval "$(cat "$PREFIX")"
+        sleep 30 & p=$!
+        proc_stopped "$p" && exit 2
+        kill -STOP "$p" 2>/dev/null
+        sleep 0.2
+        proc_stopped "$p" || exit 3
+        kill -CONT "$p" 2>/dev/null
+        kill "$p" 2>/dev/null
+        wait "$p" 2>/dev/null
+        exit 0
+    ' self
+    check proc-stopped 0 $?
+    rm -rf "$COLOROS_RUNTIME_DIR"
+}
+lock_case
+
+# 3. wait_for_service: running accepted, stopping and the marker rejected.
+wait_case() { # state marker
+    COLOROS_RUNTIME_DIR=$work/wait bash -c '
+        eval "$(cat "$PREFIX")"
+        RUN=$COLOROS_RUNTIME_DIR
+        SESSION=$RUN/session.test
+        mkdir -p "$SESSION"
+        boot_id() { echo testboot; }
+        sleep() { :; }
+        start_service() { :; }
+        start=$(proc_start $$)
+        printf "%s %s testboot session.test\n" "$$" "$start" > "$RUN/owner"
+        printf "pid=%s\nstart=%s\nstate=%s\n" "$$" "$start" "$1" > "$SESSION/status"
+        [ "$2" != marker ] || : > "$RUN/stopping"
+        wait_for_service
+    ' self "$1" "$2"
+}
+mkdir -p "$work/wait"
+wait_case running no-marker; check wait-running 0 $?
+wait_case stopping no-marker; check wait-stopping 1 $?
+wait_case running marker; check wait-marker 1 $?
+
+# 4. Shell listener: live line accepted, one replay dropped, clock rollback re-based.
+listener_case() {
+    local mock=$work/mock
+    mkdir -p "$mock"
+    cat > "$mock/logcat" <<'SH'
+#!/usr/bin/env bash
+now=$(date +%s)
+case "${FIXTURE_MODE:-live}" in
+    live) printf '        %s.000 1 1 I wm_set_resumed_activity: [0,one.app/.Main,resume]\n' "$((now + 5))" ;;
+    replay)
+        printf '        %s.123 1 1 I wm_set_resumed_activity: [0,one.app/.Main,resume]\n' "$((now - 90))"
+        printf '        %s.500 1 1 I wm_set_resumed_activity: [0,two.app/.Main,resume]\n' "$((now + 5))" ;;
+    rollback)
+        printf '        %s.123 1 1 I wm_set_resumed_activity: [0,one.app/.Main,resume]\n' "$((now - 90))"
+        printf '        %s.456 1 1 I wm_set_resumed_activity: [0,two.app/.Main,resume]\n' "$((now - 89))" ;;
+esac
+SH
+    chmod 0755 "$mock/logcat"
+    PATH=$mock:$PATH FIXTURE_MODE=$1 COLOROS_RUNTIME_DIR=$work/listener \
+    COLOROS_SHELL=$(command -v bash) bash -c '
+        eval "$(cat "$PREFIX")"
+        SESSION=$(mktemp -d)
+        shell_listener > "$1"
+        exec 4<&-
+        exit 0
+    ' self "$work/listener.out"
+}
+listener_case live
+check listener-live yes "$(grep -qx '@app:one.app' "$work/listener.out" && echo yes || echo no)"
+listener_case replay
+check listener-replay-old no "$(grep -qx '@app:one.app' "$work/listener.out" && echo yes || echo no)"
+check listener-replay-live yes "$(grep -qx '@app:two.app' "$work/listener.out" && echo yes || echo no)"
+listener_case rollback
+check listener-rollback yes "$(grep -qx '@app:two.app' "$work/listener.out" && echo yes || echo no)"
+
+# 5. Global-rate floor: unknown foreground, screen-off, and stop all push the global rate.
+floor_case() {
+    COLOROS_RUNTIME_DIR=$work/floor bash -c '
+        eval "$(cat "$PREFIX")"
+        log_message() { :; }
+        worker_publish() { :; }
+        retire_listener() { :; }
+        RUN=$COLOROS_RUNTIME_DIR
+        SESSION=$RUN/session.test
+        mkdir -p "$SESSION"
+        global_rate=125
+        rules="com.game=360
+"
+        mappings="125=cmd125
+360=cmd360
+"
+        fallback_enabled=0 fallback_apps=" " interval=3
+        mode=recovery error= stream_ready=0 next_focus=0
+        last_command= applied= apply_called=0 apply_target_value=
+        apply_target() { apply_called=$((apply_called + 1)); apply_target_value=$target; last_command="cmd-$target"; applied=$target; return 0; }
+        foreground=
+        set_foreground ""
+        [ "$target" = 125 ] && [ "$apply_called" = 1 ] && [ "$apply_target_value" = 125 ] || exit 11
+        set_foreground com.game
+        [ "$target" = 360 ] && [ "$apply_target_value" = 360 ] || exit 12
+        last_command= target=360 apply_called=0 screen=awake
+        set_screen asleep
+        [ "$apply_called" = 1 ] && [ "$apply_target_value" = 125 ] || exit 13
+        last_command= stopping=0 handoff=0 listener_pid= apply_called=0
+        finish_worker
+        [ "$apply_called" = 1 ] && [ "$apply_target_value" = 125 ] || exit 14
+        last_command= stopping=0 handoff=1 listener_pid= apply_called=0
+        finish_worker
+        [ "$apply_called" = 0 ] || exit 15
+        exit 0
+    ' self
+}
+mkdir -p "$work/floor"
+floor_case; check global-floor 0 $?
+
+# 6. rust_verify: arm64 accepted, x86_64 only under the ABI test hook.
+rust_case() { # binary abi_ok
+    local dir=$work/rust
+    mkdir -p "$dir/bin"
+    cp "$1" "$dir/bin/touch-listener"
+    PREFIX="$PREFIX" MODDIR="$dir" bash -c '
+        eval "$(cat "$PREFIX")"
+        MODDIR=$1
+        boot_id() { echo testboot; }
+        rust_check() { printf "ok\n"; }
+        COLOROS_NATIVE_ABI_OK=$2 rust_verify
+    ' self "$dir" "$2"
+}
+if [ -f "$repo/native/target/aarch64-linux-android/release/touch-listener" ] &&
+    [ -f "$repo/native/target/x86_64-linux-android/release/touch-listener" ]; then
+    check rust-arm64       ok          "$(rust_case "$repo/native/target/aarch64-linux-android/release/touch-listener" 0)"
+    check rust-x86-no-hook elf_invalid "$(rust_case "$repo/native/target/x86_64-linux-android/release/touch-listener" 0)"
+    check rust-x86-hook    ok          "$(rust_case "$repo/native/target/x86_64-linux-android/release/touch-listener" 1)"
+else
+    echo 'skip rust-verify checks (test binaries not built)'
+fi
+printf 'PASS %s / FAIL %s\n' "$pass" "$fail"
+[ "$fail" = 0 ]
