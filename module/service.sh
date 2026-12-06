@@ -36,31 +36,69 @@ lock_ready() {
     [ -x /data/adb/ksu/bin/busybox ] || [ -x /data/adb/magisk/busybox ]
 }
 # flock when available; otherwise an atomic mkdir lease with the same identity
-# checks. A lease left by a dead process is reclaimed once, never trusted.
+# checks. A lease left by a dead process is reclaimed under a short-lived
+# mutex, and a missing owner is given a grace period instead of being trusted.
+lock_owner_alive() {
+    local pid start boot
+    IFS=' ' read -r pid start boot 2>/dev/null < "$1/owner" || return 1
+    [ "$boot" = "$(boot_id)" ] && identity_matches "$pid" "$start"
+}
+lock_reclaim() {
+    local name=$1 dir reclaim age
+    dir=$RUN/$name.lock.d
+    reclaim=$RUN/$name.reclaim
+    if ! mkdir "$reclaim" 2>/dev/null; then
+        # Only a reclaimer that died inside the mutex can leave it behind.
+        age=$(( $(clock) - $(stat -c %Y "$reclaim" 2>/dev/null || clock) ))
+        [ "$age" -ge 30 ] || return 1
+        rm -rf "$reclaim"
+        mkdir "$reclaim" 2>/dev/null || return 1
+    fi
+    if lock_owner_alive "$dir"; then
+        rmdir "$reclaim" 2>/dev/null || true
+        return 1
+    fi
+    rm -rf "$dir"
+    rmdir "$reclaim" 2>/dev/null || true
+    return 0
+}
 lock_acquire() {
-    local name=$1 fd=$2 pid start boot
+    local name=$1 fd=$2 attempt=0 missing=0 start
     if lock_ready; then
         eval "exec $fd> \"\$RUN/$name.lock\""
         eval "lock_tool -n 0 <&$fd"
         return
     fi
-    if mkdir "$RUN/$name.lock.d" 2>/dev/null; then
-        start=$(proc_start "$$") || return 127
-        printf '%s %s %s\n' "$$" "$start" "$(boot_id)" > "$RUN/$name.lock.d/owner"
-        return 0
-    fi
-    if IFS=' ' read -r pid start boot < "$RUN/$name.lock.d/owner" 2>/dev/null &&
-        [ "$boot" = "$(boot_id)" ] && identity_matches "$pid" "$start"; then
-        return 1
-    fi
-    rm -rf "$RUN/$name.lock.d"
-    mkdir "$RUN/$name.lock.d" 2>/dev/null || return 1
-    start=$(proc_start "$$") || return 127
-    printf '%s %s %s\n' "$$" "$start" "$(boot_id)" > "$RUN/$name.lock.d/owner"
+    while [ "$attempt" -lt 50 ]; do
+        attempt=$((attempt + 1))
+        if mkdir "$RUN/$name.lock.d" 2>/dev/null; then
+            start=$(proc_start "$$") || return 127
+            printf '%s %s %s\n' "$$" "$start" "$(boot_id)" > "$RUN/$name.lock.d/owner" || return 127
+            return 0
+        fi
+        if [ -f "$RUN/$name.lock.d/owner" ]; then
+            missing=0
+            lock_owner_alive "$RUN/$name.lock.d" && return 1
+            lock_reclaim "$name" && continue
+            return 1
+        fi
+        missing=$((missing + 1))
+        if [ "$missing" -ge 10 ]; then
+            lock_reclaim "$name" && { missing=0; continue; }
+            return 1
+        fi
+        sleep 0.1
+    done
+    return 1
 }
 lock_release() {
+    local name=$1 dir pid start boot
     lock_ready && return 0
-    rm -rf "$RUN/$1.lock.d"
+    dir=$RUN/$name.lock.d
+    IFS=' ' read -r pid start boot 2>/dev/null < "$dir/owner" || return 0
+    if [ "$pid" = "$$" ] && [ "$boot" = "$(boot_id)" ] && identity_matches "$pid" "$start"; then
+        rm -rf "$dir"
+    fi
 }
 clock() { date +%s; }
 
