@@ -7,10 +7,13 @@
 
 按前台应用自动切换 ColorOS 触控采样率档位的 KernelSU / Magisk 模块。模块默认关闭，安装后可在支持 WebUI 的模块管理器中启用。
 
-<p>
-  <img src="assets/screenshots/overview.png" width="320" alt="概览页">
-  <img src="assets/screenshots/rules.png" width="320" alt="规则页">
-</p>
+<table style="width:auto">
+  <tr><th>概览</th><th>规则</th></tr>
+  <tr>
+    <td><img src="assets/screenshots/overview.png" width="220" alt="概览页"></td>
+    <td><img src="assets/screenshots/rules.png" width="220" alt="规则页"></td>
+  </tr>
+</table>
 
 > **正式版**
 >

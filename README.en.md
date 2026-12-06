@@ -7,10 +7,13 @@
 
 A KernelSU / Magisk module that switches ColorOS touch sampling rate presets based on the foreground app. The module is disabled by default and can be enabled after installation from a module manager that supports WebUI.
 
-<p>
-  <img src="assets/screenshots/overview.png" width="320" alt="Overview page">
-  <img src="assets/screenshots/rules.png" width="320" alt="Rules page">
-</p>
+<table style="width:auto">
+  <tr><th>Overview</th><th>Rules</th></tr>
+  <tr>
+    <td><img src="assets/screenshots/overview.png" width="220" alt="Overview page"></td>
+    <td><img src="assets/screenshots/rules.png" width="220" alt="Rules page"></td>
+  </tr>
+</table>
 
 > **Official build**
 >
