@@ -1,5 +1,7 @@
 # ColorOS Touch
 
+> **语言 / Language**: 简体中文 | [English](README.en.md)
+
 [![Release](https://img.shields.io/github/v/release/FIOIU8/ColorOSTouch?label=release)](https://github.com/FIOIU8/ColorOSTouch/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -27,20 +29,20 @@
 
 在 WebUI 的「高级设置 → 监听后端」选择 **Rust 优先** 或 **Shell 优先**。选择保存在配置里，切换不需要重装或重启服务；升级时保留原选择，新安装默认 Shell 优先。
 
-Rust 优先时，若监听器无法加载，或在 1 分钟内连续失败 3 次，会临时降级为 Shell 监听：诊断页显示横幅，点「重新检测」可重试 Rust，30 分钟后也会自动再试。降级不跨重启保留。
+Rust 优先时，若监听器无法加载，或连续失败 3 次且累计失效至少 60 秒，会临时降级为 Shell 监听：诊断页显示横幅，点「重新检测」可重试 Rust，30 分钟后也会自动再试。降级不跨重启保留。
 
 ## 功能
 
 - 按前台应用选择触控采样率档位，全局档位可单独设置。
 - 默认关闭；开关、规则、映射、应用名称和特殊应用名单在升级时保留。
 - WebUI 提供概览、规则编辑、诊断、应用名称映射和高级设置。
-- 息屏、锁屏或无法确认前台时回到全局档位并暂停前台查询；worker 每 5 秒校验 supervisor 与监听器身份，任一层异常退出都会自动重建。
+- 息屏时回到全局档位并暂停前台查询；锁屏或无法确认前台时回到全局档位，亮屏期间按低频继续校准。worker 每 5 秒校验 supervisor、监听器与 logcat 身份，异常退出或被停止都会自动重建。
 - 模块不申请网络权限，也不访问互联网。
 
 ## 前置条件
 
 - ColorOS 13+ / Android 13+。
-- 已 root，并安装 KernelSU 或 Magisk；建议使用支持 WebUI 的管理器。
+- 已 root，并安装 KernelSU 或 Magisk；建议使用支持 WebUI 的管理器。WebUI 依赖管理器注入的 JavaScript 接口（KernelSU 为 `window.ksu`）；仅安装 Magisk 不会自带该接口。
 - Rust 监听仅支持 `arm64-v8a`；其他设备自动使用 Shell 监听，无需更换安装包。
 
 ## 安装
@@ -52,7 +54,7 @@ Rust 优先时，若监听器无法加载，或在 1 分钟内连续失败 3 次
 
 ### 升级
 
-直接在管理器中覆盖安装新 ZIP，开关、规则、映射、应用名称和监听后端选择都会保留。旧观察器模式会自动迁移为名单轮询。从旧的双包版本升级时无需先卸载，安装包会接管为一个合并包。
+直接在管理器中覆盖安装新 ZIP，开关、规则、映射、应用名称和监听后端选择都会保留：安装器优先迁移当前 ColorOSTouch 目录的配置，再回退到更早的 ColorOSDynamic 安装。旧观察器模式会自动迁移为名单轮询。从旧的双包版本升级时无需先卸载，安装包会接管为一个合并包。
 
 从 1.0.1 升级到 2.0.0 时，安装器会迁移配置，并把旧的 `ColorOSDynamic` 模块标记为停用和移除；重启后只保留 `ColorOSTouch` 模块，请勿再操作旧模块。旧的运行时目录 `/data/adb/ColorOSDynamic` 不再使用，确认升级正常后可手动删除。
 
@@ -68,7 +70,7 @@ Rust 优先时，若监听器无法加载，或在 1 分钟内连续失败 3 次
 
 ## 监听与息屏
 
-两种监听后端使用相同的规则和硬件命令。事件明确时直接更新前台，焦点不明时查询系统。明确的应用切换会在至少 500 毫秒后追加一次权威确认；连续的焦点/冲突事件合并为有限次查询，避免应用启动阶段反复调用 `dumpsys`。亮屏期间每 60 秒校准一次，名单应用可配置更短间隔。确认息屏后回到全局档并暂停前台查询。若本次事件连接已确认亮屏和息屏事件，息屏期间不再查询前台，但 worker 每 5 秒检查监听器身份；无法确认事件覆盖的设备会继续低频检查电源状态。
+两种监听后端使用相同的规则和硬件命令。事件明确时直接更新前台，焦点不明时查询系统。明确的应用切换会在至少 500 毫秒后追加一次权威确认；连续的焦点/冲突事件合并为有限次查询，避免应用启动阶段反复调用 `dumpsys`。亮屏期间每 60 秒校准一次，名单应用可配置更短间隔。确认息屏后回到全局档并暂停前台查询。若本次事件连接已确认亮屏和息屏事件，息屏期间不再查询前台，但 worker 每 5 秒检查监听器与 logcat 身份；无法确认事件覆盖的设备会继续低频检查电源状态。
 
 服务只在状态变化时发布状态，没有周期心跳。Shell 负责配置、状态、规则和 HAL 调用。Shell 监听通过 `logcat` 读取事件；Rust 监听由 native 读取、识别和合并事件，监听器不可用时按上文降级为 Shell 事件源并在诊断页标注。WebUI 的定时刷新只在可见的概览页工作，日志按需读取。
 
@@ -83,6 +85,7 @@ Rust 优先时，若监听器无法加载，或在 1 分钟内连续失败 3 次
 
 ```sh
 node --test tools/test_rate_layout.js
+bash tools/test_service_logic.sh
 cargo fmt --manifest-path native/Cargo.toml -- --check
 cargo clippy --locked --all-targets --manifest-path native/Cargo.toml -- -D warnings
 cargo test --locked --manifest-path native/Cargo.toml
