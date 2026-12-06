@@ -292,7 +292,8 @@ apply_target() {
     if limited "$@" >/dev/null 2>&1; then
         last_command=$command
         applied=$target
-        log_message "rate=$applied foreground=${foreground:--}"
+        lookup "$names" "$foreground"
+        log_message "rate=$applied foreground=${foreground:--}${found:+ name=$found}"
         return 0
     fi
     error=apply_failed

@@ -207,6 +207,28 @@ floor_case() {
 mkdir -p "$work/floor"
 floor_case; check global-floor 0 $?
 
+# 7. touch.log carries the foreground app name next to the package.
+log_case() {
+    LOGFILE=$work/touch.log bash -c '
+        eval "$(cat "$PREFIX")"
+        log_message() { printf "%s\n" "$*" >> "$LOGFILE"; }
+        limited() { return 0; }
+        names="com.game=游戏
+"
+        mappings="125=cmd125
+360=cmd360
+"
+        global_rate=125 last_command= applied=
+        target=360 foreground=com.game
+        apply_target || exit 11
+        grep -qx "rate=360 foreground=com.game name=游戏" "$LOGFILE" || exit 12
+        last_command= target=125 foreground=
+        apply_target || exit 13
+        grep -qx "rate=125 foreground=-" "$LOGFILE" || exit 14
+    ' self
+}
+log_case; check log-app-name 0 $?
+
 # 6. rust_verify: arm64 accepted, x86_64 only under the ABI test hook.
 rust_case() { # binary abi_ok
     local dir=$work/rust
