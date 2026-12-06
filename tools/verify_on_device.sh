@@ -114,7 +114,7 @@ ctl enable
 ctl enable
 if [ "${TOUCH_TEST_RUST_FAIL:-0}" = 1 ]; then
     expect backend=rust
-    expect backend_error=rust_failed
+    expect backend_error=rust_unstable
     ctl disable
     expect enabled=0
     tap 'Repeated native startup failures stay on Rust'
@@ -124,7 +124,7 @@ if [ "${TOUCH_TEST_RUST_BROKEN:-0}" = 1 ]; then
     expect backend_error=rust_start_failed
     grep -F 'native_error=spawn' runtime/touch.log >/dev/null || fail native_error_log
     expect backend=rust
-    expect backend_error=rust_failed
+    expect backend_error=rust_unstable
     ctl disable
     expect enabled=0
     tap 'Native startup failure stays on Rust and reports the reason'

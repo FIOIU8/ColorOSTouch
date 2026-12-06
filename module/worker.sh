@@ -619,7 +619,7 @@ worker_main() {
                         worker_publish
                         continue
                     elif [ "$rust_failures" -ge 2 ]; then
-                        backend_error=rust_failed
+                        backend_error=rust_unstable
                     elif [ "$reader_announced" = 0 ]; then
                         backend_error=rust_start_failed
                     fi
@@ -655,7 +655,7 @@ worker_main() {
                 rust_down_since=0
                 next_probe=$((SECONDS + 5))
                 if [ "$fallback" = 0 ]; then
-                    case "$backend_error" in rust_start_failed|rust_failed) backend_error= ;; esac
+                    case "$backend_error" in rust_start_failed|rust_unstable|rust_failed) backend_error= ;; esac
                 fi
                 sync_screen force
                 worker_publish
