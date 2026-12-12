@@ -69,41 +69,36 @@ default_backend() {
     fi
 }
 
-ensure_profile() {
-    if [ -f "$CONFIG" ]; then
-        validate_profile "$CONFIG" && return 0
-        # Keep the damaged profile for inspection, then rebuild from the
-        # packaged defaults so a broken file cannot leave the module unusable.
-        mv -f "$CONFIG" "$CONFIG.bad" 2>/dev/null || return 1
-        log_message "error=config_recovered"
-    fi
-    local temp
+ensure_profile() (
+    lock_profile || return 1
+    if [ -f "$CONFIG" ] && validate_profile "$CONFIG"; then return 0; fi
+    local temp recovered=0
     temp=$(mktemp "$MODDIR/.profile.XXXXXX") || return 1
-    if {
+    trap 'rm -f "$temp"' EXIT
+    {
         printf 'schema=1\nbackend=%s\n[rules]\n' "$(default_backend)"
         cat "$MODDIR/touch_opt.conf" && printf '\n[rates]\n' && cat "$MODDIR/rate_code.conf" &&
         printf '\n[monitor]\n' && sed -e 's/^fallback_method=observer$/fallback_method=polling/' -e 's/^fallback_package=/fallback_app=/' "$MODDIR/monitor_config.conf" &&
         printf '\n[names]\n' && cat "$MODDIR/app_names.conf"
-    } > "$temp" && validate_profile "$temp"; then
-        # Another startup path may be migrating at the same time. Install once.
-        ln "$temp" "$CONFIG" 2>/dev/null || [ -f "$CONFIG" ] || { rm -f "$temp"; return 1; }
-        rm -f "$temp"
-        return 0
+    } > "$temp" && validate_profile "$temp" || return 1
+    # Save and recovery share one lock; never rename the active file away.
+    if [ -f "$CONFIG" ]; then
+        cp "$CONFIG" "$CONFIG.bad" || return 1
+        recovered=1
     fi
-    rm -f "$temp"
-    return 1
-}
+    mv -f "$temp" "$CONFIG" || return 1
+    if [ "$recovered" = 1 ]; then log_message 'error=config_recovered'; fi
+    return 0
+)
 
-save_profile() {
+save_profile() (
     local temp
     [ -n "$1" ] && [ "${#1}" -le 60000 ] || return 1
+    lock_profile || return 1
     temp=$(mktemp "$MODDIR/.profile.XXXXXX") || return 1
-    if printf '%s' "$1" | base64 -d > "$temp" && validate_profile "$temp" && mv -f "$temp" "$CONFIG"; then
-        return 0
-    fi
-    rm -f "$temp"
-    return 1
-}
+    trap 'rm -f "$temp"' EXIT
+    printf '%s' "$1" | base64 -d > "$temp" && validate_profile "$temp" && mv -f "$temp" "$CONFIG"
+)
 
 load_profile() {
     # Capture a single inode before validating and parsing. Save uses rename.
