@@ -75,13 +75,7 @@ async function run() {
         }
         if (op === 'apps') output = apps.map(pkg => `package:${pkg}`).join('\n');
         if (op === 'logs') output = 'rate=360 foreground=com.example.game';
-        if (op === 'save') {
-          storedProfile = new TextDecoder().decode(Uint8Array.from(atob(payload), char => char.charCodeAt(0)));
-          if (window.failApply) {
-            originalSetTimeout(() => window[callback](1, '', 'saved_not_applied'), 10);
-            return;
-          }
-        }
+        if (op === 'save') storedProfile = new TextDecoder().decode(Uint8Array.from(atob(payload), char => char.charCodeAt(0)));
         originalSetTimeout(() => window[callback](0, output, ''), 10);
       } };
     }, { profile, status, apps });
@@ -237,10 +231,8 @@ async function run() {
     assert.equal(await page.locator('#backend').count(), 1);
     assert.equal(await page.locator('#backend').inputValue(), 'shell');
     await page.locator('#advanced summary').click();
-    await page.evaluate(() => { window.failApply = true; });
     await page.locator('#save').click();
     await page.locator('#save-bar').waitFor({ state: 'hidden' });
-    await page.getByText('配置已保存，但服务未确认应用，请重新启用或重启服务', { exact: true }).waitFor();
     await page.locator('nav [data-page="diagnostics"]').click();
     await page.locator('#diagnostics').waitFor();
     const beforeLogs = await page.evaluate(() => window.calls.filter(call => call === 'logs').length);

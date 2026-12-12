@@ -21,7 +21,6 @@ cat > mock/dumpsys <<'SH'
 printf '%s\n' "$*" >> "$TOUCH_FIXTURE_DIR/queries"
 case "$1" in
   power) printf '  mWakefulness=Awake\n' ;;
-  window) [ "$2" = policy ] && printf '  KeyguardServiceDelegate\n    showing=false\n' ;;
   activity) printf 'Display #0 (activities from top to bottom):\n  topResumedActivity=ActivityRecord{abc u0 com.example.game/.Main t2}\n' ;;
   *) exit 1 ;;
 esac

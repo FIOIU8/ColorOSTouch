@@ -1,7 +1,7 @@
 id=ColorOSTouch
 name=ColorOS Touch
-version=2.3.1
-versionCode=7
+version=2.3.0
+versionCode=6
 author=FIOIU8
 description=正式版 · 按应用调整触控采样率 · 双后端可选 · 监听自愈 · 默认关闭
 homepage=https://github.com/FIOIU8/ColorOSTouch

@@ -115,7 +115,7 @@ if (typeof document !== 'undefined') (() => {
   const packagePattern = /^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+$/;
   // Control operations can wait on worker cleanup; keep the UI timeout above
   // the server-side worst case instead of reporting a false failure.
-  const execTimeout = { restart: 40000, enable: 40000, disable: 65000, save: 40000, resync: 40000 };
+  const execTimeout = { restart: 30000, enable: 20000, disable: 20000, save: 20000, resync: 20000 };
   const zh = {
     overview:'概览', rules:'规则', diagnostics:'诊断', preferences:'界面设置', theme:'主题', language:'语言', system:'系统', light:'浅色', dark:'深色', done:'完成', nav:'主导航',
     applied:'最近成功下发', enable:'启用触控优化', target:'目标档', global:'全局档', foreground:'前台应用', search:'搜索应用或包名', addRule:'新增规则', advanced:'高级设置',
@@ -123,11 +123,11 @@ if (typeof document !== 'undefined') (() => {
     unsaved:'有未保存的修改', discard:'撤销', save:'保存', resync:'重新检测', refresh:'刷新状态', logs:'运行日志', loadLogs:'查看', copy:'复制', logEmpty:'日志按需读取',
     newRule:'新增应用规则', packageName:'应用包名', installedApps:'已安装应用', cancel:'取消', add:'添加', leavePrompt:'离开此页前，保存或放弃修改。', remove:'移除', empty:'没有匹配的应用规则',
     loading:'加载中', running:'运行中', paused:'息屏暂停', degraded:'降级运行', disabled:'已关闭', stopped:'服务未运行', starting:'启动中', stopping:'停止中', unknown:'未知',
-    events:'事件监听', watchlistMode:'名单轮询', recovery:'监听恢复中', screen:'屏幕', awake:'亮屏', asleep:'息屏', keyguard:'锁屏状态', locked:'已锁屏', unlocked:'已解锁', mode:'检测方式', updated:'最后更新', reason:'诊断信息', release:'版本类型', official:'正式版',
+    events:'事件监听', watchlistMode:'名单轮询', recovery:'监听恢复中', screen:'屏幕', awake:'亮屏', asleep:'息屏', mode:'检测方式', updated:'最后更新', reason:'诊断信息', release:'版本类型', official:'正式版',
     saved:'已保存', failed:'操作失败', config_invalid:'配置无效，请检查档位映射、包名和校准间隔', control_busy:'服务繁忙，请稍后重试', copied:'已复制', unavailable:'未找到日志', disable_pending:'服务未能在超时内停止',
     calcRule:'编辑规则', none:'无', turnOn:'开启服务', turnOff:'关闭服务', setGlobal:'切换全局档', foreground_unknown:'无法确认前台应用', event_stream_lost:'事件流中断，正在重连', apply_failed:'触控命令失败或超时',
     power_unknown:'无法确认屏幕状态', rust_unavailable:'此安装包或设备不支持 Rust 监听', rust_start_failed:'Rust 监听无法启动，正在重试', rust_unstable:'Rust 监听不稳定，正在重试', rust_failed:'Rust 监听失败，已降级为 Shell 监听', rust_binary_missing:'Rust 监听文件缺失，已降级为 Shell 监听', rust_abi_unsupported:'设备架构不支持 Rust 监听，已降级为 Shell 监听', rust_elf_invalid:'Rust 监听文件损坏，已降级为 Shell 监听', worker_exited:'工作进程已退出，正在重试',
-    restart:'重试启动', resyncSent:'已请求重新检测', restore_failed:'停用时未能恢复全局档', compatibility:'兼容档', readOnly:'读取配置失败，请刷新重试', saved_not_applied:'配置已保存，但服务未确认应用，请重新启用或重启服务', resync_failed:'服务未能确认重新检测', lock_unavailable:'未找到可用的 flock，模块无法安全运行', keyguard_unknown:'无法确认锁屏状态，已使用全局档', worker_unresponsive:'工作进程无响应，正在恢复', restored:'全局档已恢复', preview:'浏览器预览',
+    restart:'重试启动', resyncSent:'已请求重新检测', restore_failed:'停用时未能恢复全局档', compatibility:'兼容档', readOnly:'读取配置失败，请刷新重试', preview:'浏览器预览',
     rust_fallback:'Rust 监听不可用，当前由 Shell 监听接管。点击“重新检测”重试 Rust。', restarted:'已重启服务', rustFirst:'Rust 优先', shellFirst:'Shell 优先',
   };
   const en = {
@@ -137,11 +137,11 @@ if (typeof document !== 'undefined') (() => {
     unsaved:'Unsaved changes', discard:'Discard', save:'Save', resync:'Detect again', refresh:'Refresh status', logs:'Service log', loadLogs:'View', copy:'Copy', logEmpty:'Load logs on demand',
     newRule:'New app rule', packageName:'Package name', installedApps:'Installed apps', cancel:'Cancel', add:'Add', leavePrompt:'Save or discard your changes before leaving.', remove:'Remove', empty:'No matching rules',
     loading:'Loading', running:'Running', paused:'Screen off', degraded:'Degraded', disabled:'Off', stopped:'Service stopped', starting:'Starting', stopping:'Stopping', unknown:'Unknown',
-    events:'Event stream', watchlistMode:'Watchlist polling', recovery:'Reconnecting', screen:'Screen', awake:'On', asleep:'Off', keyguard:'Lock screen', locked:'Locked', unlocked:'Unlocked', mode:'Detection', updated:'Last updated', reason:'Diagnostics', release:'Release', official:'Official',
+    events:'Event stream', watchlistMode:'Watchlist polling', recovery:'Reconnecting', screen:'Screen', awake:'On', asleep:'Off', mode:'Detection', updated:'Last updated', reason:'Diagnostics', release:'Release', official:'Official',
     saved:'Saved', failed:'Operation failed', config_invalid:'Invalid profile. Check rate mappings, package names, and interval.', control_busy:'Service is busy. Try again shortly.', copied:'Copied', unavailable:'No log entries', disable_pending:'The service did not stop before the timeout',
     calcRule:'Edit rules', none:'None', turnOn:'Enable service', turnOff:'Disable service', setGlobal:'Set global rate', foreground_unknown:'Foreground app could not be confirmed', event_stream_lost:'Event stream interrupted. Reconnecting.', apply_failed:'Touch command failed or timed out',
     power_unknown:'Screen state could not be confirmed', rust_unavailable:'Rust is unavailable on this build or device', rust_start_failed:'Rust listener could not start. Retrying.', rust_unstable:'Rust listener is unstable. Retrying.', rust_failed:'Rust listener failed. Using the Shell listener.', rust_binary_missing:'Rust listener is missing. Using the Shell listener.', rust_abi_unsupported:'This device cannot run the Rust listener. Using the Shell listener.', rust_elf_invalid:'Rust listener is damaged. Using the Shell listener.', worker_exited:'Worker stopped. Retrying.',
-    restart:'Retry start', resyncSent:'Detection requested', restore_failed:'Could not restore the global setting on stop', compatibility:'Compatibility rate', readOnly:'Could not read profile. Refresh to retry.', saved_not_applied:'Saved, but the service did not confirm applying the profile. Restart the service.', resync_failed:'The service did not confirm detection.', lock_unavailable:'This device has no usable flock; the module cannot run safely.', keyguard_unknown:'Lock screen state is unknown. Using the global preset.', worker_unresponsive:'Worker is unresponsive. Recovering.', restored:'Global preset restored', preview:'Browser preview',
+    restart:'Retry start', resyncSent:'Detection requested', restore_failed:'Could not restore the global setting on stop', compatibility:'Compatibility rate', readOnly:'Could not read profile. Refresh to retry.', preview:'Browser preview',
     rust_fallback:'The Rust listener is unavailable; the Shell listener is handling events. Use Detect again to retry Rust.', restarted:'Service restarted', rustFirst:'Prefer Rust', shellFirst:'Prefer Shell',
   };
 
@@ -487,13 +487,12 @@ if (typeof document !== 'undefined') (() => {
     // Without a usable native listener the preference cannot be honoured.
     $('backend').disabled = busy || status.experimental !== '1';
     const rows = [
-      ['state', t(state)], ['backend', status.backend || '—'],
+      ['state', t(state)], ['backend', status.backend || status.preferred_backend || '—'],
       ['release', t('official')],
       ['mode', status.mode ? t(status.mode === 'watchlist' ? 'watchlistMode' : status.mode) : '—'],
       ['screen', status.screen ? t(status.screen) : '—'],
-      ['keyguard', status.keyguard ? t(status.keyguard) : '—'],
       ['updated', status.updated ? new Date(Number(status.updated) * 1000).toLocaleString(document.documentElement.lang) : '—'],
-      ['reason', [status.error, status.backend_error, status.restored === '1' ? 'restored' : '', preview ? 'preview' : ''].filter(Boolean).map(t).join(' · ') || '—'],
+      ['reason', [status.error, status.backend_error, preview ? 'preview' : ''].filter(Boolean).map(t).join(' · ') || '—'],
     ];
     $('details').replaceChildren(...rows.map(([key, value]) => {
       const term = document.createElement('dt');
@@ -779,8 +778,8 @@ if (typeof document !== 'undefined') (() => {
     window.visualViewport?.addEventListener('resize', reposition);
     window.visualViewport?.addEventListener('scroll', reposition);
   }
-  function refreshStatus(fresh = false) {
-    if (statusJob) return fresh ? statusJob.then(() => refreshStatus(true)) : statusJob;
+  function refreshStatus() {
+    if (statusJob) return statusJob;
     statusJob = exec('status').then(text => {
       status = parseFields(text);
       renderStatus();
@@ -789,7 +788,7 @@ if (typeof document !== 'undefined') (() => {
   }
   function schedule() {
     clearTimeout(timer);
-    if (page === 'overview' && !document.hidden && !busy && !statusJob) timer = setTimeout(() => refreshStatus(), 15000);
+    if (page === 'overview' && !document.hidden && !busy && !statusJob) timer = setTimeout(refreshStatus, 15000);
   }
   function setBusy(value) { busy = value; renderStatus(); updateDirty(); schedule(); }
   async function save() {
@@ -800,19 +799,12 @@ if (typeof document !== 'undefined') (() => {
       const shortcutsSnapshot = JSON.stringify(shortcuts);
       const payload = encode(snapshot);
       if (payload.length > 60000) throw new Error('config_invalid');
-      let warning;
-      if (snapshot !== original) {
-        try { await exec('save', payload); }
-        catch (error) {
-          if (error.message !== 'saved_not_applied') throw error;
-          warning = error.message;
-        }
-      }
+      if (snapshot !== original) await exec('save', payload);
       original = snapshot;
       originalShortcuts = shortcutsSnapshot;
       writePref('touch-ui-shortcuts-v2', originalShortcuts);
-      await refreshStatus(true);
-      notify(warning || 'saved', Boolean(warning));
+      await refreshStatus();
+      notify('saved');
       return true;
     } catch (error) {
       notify(error.message || 'failed', true);
@@ -853,21 +845,21 @@ if (typeof document !== 'undefined') (() => {
   async function changeEnabled(wanted) {
     if (busy || !(await allowLeave())) { renderStatus(); return; }
     setBusy(true);
-    try { await exec(wanted ? 'enable' : 'disable'); }
+    try { await exec(wanted ? 'enable' : 'disable'); await refreshStatus(); }
     catch (error) { notify(error.message || 'failed', true); }
-    finally { await refreshStatus(true); setBusy(false); }
+    finally { setBusy(false); }
   }
   async function runResync() {
     if (busy || status.enabled !== '1') return;
     setBusy(true);
-    try { await exec('resync'); await refreshStatus(true); notify('resyncSent'); }
+    try { await exec('resync'); await refreshStatus(); notify('resyncSent'); }
     catch (error) { notify(error.message || 'failed', true); }
     finally { setBusy(false); }
   }
   async function runRestart() {
     if (busy || status.enabled !== '1') return;
     setBusy(true);
-    try { await exec('restart'); await refreshStatus(true); notify('restarted'); }
+    try { await exec('restart'); await refreshStatus(); notify('restarted'); }
     catch (error) { notify(error.message || 'failed', true); }
     finally { setBusy(false); }
   }

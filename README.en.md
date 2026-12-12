@@ -32,7 +32,7 @@ A KernelSU / Magisk module that switches ColorOS touch sampling rate presets bas
 
 Choose **Prefer Rust** or **Prefer Shell** in WebUI → Advanced → Listener backend. The choice is stored in the profile, switching needs no reinstall or service restart, it survives upgrades, and new installs default to Shell.
 
-With Rust preferred, the listener temporarily falls back to Shell if file/ABI checks fail, after three failed cold-start attempts, or after three failures and at least 60 seconds since the first failure of a previously ready listener: the diagnostics page shows a banner, “Detect again” retries Rust, and it is retried automatically after 30 minutes. The fallback does not survive a reboot.
+With Rust preferred, the listener temporarily falls back to Shell if it cannot load, or after 3 failures with at least 60 seconds of downtime: the diagnostics page shows a banner, “Detect again” retries Rust, and it is retried automatically after 30 minutes. The fallback does not survive a reboot.
 
 ## Features
 
@@ -47,8 +47,6 @@ With Rust preferred, the listener temporarily falls back to Shell if file/ABI ch
 - ColorOS 13+ / Android 13+.
 - Rooted with KernelSU or Magisk; a manager with WebUI support is recommended. WebUI depends on the JavaScript bridge injected by the manager (KernelSU provides `window.ksu`); Magisk alone does not provide it.
 - The Rust listener supports `arm64-v8a` only; other devices use the Shell listener automatically with the same package.
-
-A kernel lock is required: `flock` must be available from the system or the module manager BusyBox.
 
 ## Installation
 
@@ -75,9 +73,9 @@ Uninstall the module in the manager and reboot. The uninstall script disables th
 
 ## Listening and screen-off
 
-Both listener backends share the same rules and hardware commands. Explicit events update the foreground directly; ambiguous focus events query the system. An explicit app switch is followed by one authoritative confirmation at least 500 milliseconds later; consecutive focus/conflict events are coalesced into a bounded number of queries, avoiding repeated `dumpsys` calls during app startup. While the screen is on, the foreground is calibrated once every 60 seconds; watchlist apps can use a shorter interval. After screen-off is confirmed, the global preset is restored and foreground queries pause. A power check still runs about once per minute while the screen is off, so one missing wake event cannot leave monitoring paused. When the lock screen is showing or its state cannot be confirmed, only the global preset is used.
+Both listener backends share the same rules and hardware commands. Explicit events update the foreground directly; ambiguous focus events query the system. An explicit app switch is followed by one authoritative confirmation at least 500 milliseconds later; consecutive focus/conflict events are coalesced into a bounded number of queries, avoiding repeated `dumpsys` calls during app startup. While the screen is on, the foreground is calibrated once every 60 seconds; watchlist apps can use a shorter interval. After screen-off is confirmed, the global preset is restored and foreground queries pause. If the current event stream has confirmed both screen-on and screen-off events, foreground queries are skipped while the screen is off, but the worker still checks the listener and logcat identities every 5 seconds; devices whose event coverage cannot be confirmed keep a low-frequency power check.
 
-State is published only when it changes; there is no periodic disk heartbeat. Shell owns configuration, state, rules, and HAL calls. The Shell listener reads events through `logcat`; the Rust listener reads, classifies, and merges events natively, falling back to the Shell event source as described above when it is unavailable, with the reason shown on the diagnostics page. The WebUI refresh timer only runs on the visible overview page; logs are read on demand.
+State is published only when it changes; there is no periodic heartbeat. Shell owns configuration, state, rules, and HAL calls. The Shell listener reads events through `logcat`; the Rust listener reads, classifies, and merges events natively, falling back to the Shell event source as described above when it is unavailable, with the reason shown on the diagnostics page. The WebUI refresh timer only runs on the visible overview page; logs are read on demand.
 
 ## Self-healing and fallback
 

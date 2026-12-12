@@ -28,13 +28,13 @@ impl Event<'_> {
         }
     }
 
-    fn write_to(&self, mut out: impl std::io::Write, prefix: &str) -> std::io::Result<()> {
+    fn write_to(&self, mut out: impl std::io::Write) -> std::io::Result<()> {
         match self {
-            Self::App(package) => writeln!(out, "{prefix}@app:{package}"),
-            Self::Focus => writeln!(out, "{prefix}@focus"),
-            Self::Conflict => writeln!(out, "{prefix}@conflict"),
-            Self::Keyguard => writeln!(out, "{prefix}@keyguard"),
-            Self::Screen(power) => writeln!(out, "{prefix}@screen:{power}"),
+            Self::App(package) => writeln!(out, "@app:{package}"),
+            Self::Focus => writeln!(out, "@focus"),
+            Self::Conflict => writeln!(out, "@conflict"),
+            Self::Keyguard => writeln!(out, "@keyguard"),
+            Self::Screen(power) => writeln!(out, "@screen:{power}"),
         }
     }
 }
@@ -114,7 +114,6 @@ impl Merger {
         }
     }
 
-    #[cfg(test)]
     fn is_pending(&self) -> bool {
         self.pending.is_some()
     }
@@ -200,7 +199,7 @@ mod tests {
             let (expected, raw) = line.split_once('\t').unwrap();
             let mut output = Vec::new();
             if let Some(event) = classify(raw) {
-                event.write_to(&mut output, "").unwrap();
+                event.write_to(&mut output).unwrap();
             }
             let result = std::str::from_utf8(&output).unwrap().trim();
             assert_eq!(result, expected, "{raw}");
