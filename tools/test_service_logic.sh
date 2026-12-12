@@ -49,67 +49,40 @@ upgrade_case() {
 }
 upgrade_case "$work/upgrade"
 
-# 2. mkdir lease (force the no-flock path): mutual exclusion, reclaim, release.
+# 2. Kernel lock behavior, including a safe failure without flock.
 lock_case() {
-    export COLOROS_RUNTIME_DIR=$work/runtime
-    mkdir -p "$COLOROS_RUNTIME_DIR"
-    for round in 1 2 3 4 5; do
-        for i in 1 2 3 4 5 6 7 8; do
-            bash -c '
-                eval "$(cat "$PREFIX")"
-                lock_ready() { return 1; }
-                boot_id() { echo testboot; }
-                lock_acquire test 9 || exit 2
-                holder=$(cat "$RUN/holder" 2>/dev/null)
-                [ -z "$holder" ] || printf "OVERLAP %s %s\n" "$holder" "$$" >> "$RUN/overlaps"
-                printf "%s\n" "$$" > "$RUN/holder"
-                sleep 0.05
-                : > "$RUN/holder"
-                lock_release test
-            ' self &
-        done
-        wait
-    done
-    check lock-no-overlap no "$([ -s "$COLOROS_RUNTIME_DIR/overlaps" ] && echo yes || echo no)"
-    # A dead contender is ignored; its entry does not have to be reclaimed.
-    bash -c '
+    mkdir -p "$work/runtime"
+    COLOROS_RUNTIME_DIR=$work/runtime bash -c '
         eval "$(cat "$PREFIX")"
-        lock_ready() { return 1; }
-        boot_id() { echo testboot; }
-        mkdir -p "$RUN/test.lock.d"
-        printf "999999 123 testboot\n" > "$RUN/test.lock.d/000000000000.0000001"
-        lock_acquire test 9 || exit 2
-        lock_release test
-        [ -f "$RUN/test.lock.d/000000000000.0000001" ] || exit 3
-        [ "$(ls "$RUN/test.lock.d" | wc -l)" -eq 1 ] || exit 4
+        lock_tool() { return 127; }
+        lock_acquire service 8
+        [ "$?" = 127 ] && [ ! -d "$RUN/service.lock.d" ]
     ' self
-    check lock-dead-entry 0 $?
-    # Release never removes another process entry.
-    bash -c '
-        eval "$(cat "$PREFIX")"
-        lock_ready() { return 1; }
-        boot_id() { echo testboot; }
-        mkdir -p "$RUN/test.lock.d"
-        printf "999999 123 testboot\n" > "$RUN/test.lock.d/000000000000.0000001"
-        lock_release test
-        [ -f "$RUN/test.lock.d/000000000000.0000001" ] || exit 3
-        rm -rf "$RUN/test.lock.d"
-    ' self
-    check lock-release-identity 0 $?
+    check lock-unavailable 0 $?
+    if command -v flock >/dev/null 2>&1; then
+        COLOROS_RUNTIME_DIR=$work/runtime bash -c '
+            eval "$(cat "$PREFIX")"
+            lock_acquire service 8 || exit 2
+            ( exec 8>&-; ! lock_acquire service 8 ) || exit 3
+            exec 8>&-
+            lock_acquire service 8 || exit 4
+        ' self
+        check flock-exclusion-and-release 0 $?
+    else
+        echo 'skip flock contention (no flock on host)'
+    fi
     bash -c '
         eval "$(cat "$PREFIX")"
         sleep 30 & p=$!
-        proc_stopped "$p" && exit 2
-        kill -STOP "$p" 2>/dev/null
+        ! proc_stopped "$p" || exit 2
+        kill -STOP "$p"
         sleep 0.2
         proc_stopped "$p" || exit 3
-        kill -CONT "$p" 2>/dev/null
-        kill "$p" 2>/dev/null
-        wait "$p" 2>/dev/null
-        exit 0
+        kill -CONT "$p"
+        kill "$p"
+        wait "$p" 2>/dev/null || true
     ' self
     check proc-stopped 0 $?
-    rm -rf "$COLOROS_RUNTIME_DIR"
 }
 lock_case
 
@@ -253,5 +226,34 @@ if [ -f "$repo/native/target/aarch64-linux-android/release/touch-listener" ] &&
 else
     echo 'skip rust-verify checks (test binaries not built)'
 fi
+if command -v flock >/dev/null 2>&1; then
+    COLOROS_RUNTIME_DIR=$work/config-run CONFIG_TEST=$work/config-test bash -c '
+        eval "$(cat "$PREFIX")"
+        mkdir -p "$RUN" "$CONFIG_TEST"
+        for name in touch_opt.conf rate_code.conf monitor_config.conf app_names.conf; do cp "$MODDIR/$name" "$CONFIG_TEST/$name"; done
+        MODDIR=$CONFIG_TEST; CONFIG=$MODDIR/touch_profile.conf
+        echo invalid > "$CONFIG"
+        log_message() { :; }
+        # Pause recovery with the lock held. A save must wait and then win.
+        cp() {
+            if [ "$1" = "$CONFIG" ]; then
+                : > "$RUN/recovering"
+                while [ ! -f "$RUN/saving" ]; do sleep .02; done
+                sleep .25
+            fi
+            command cp "$@"
+        }
+        profile="$(printf "schema=1\nbackend=shell\n[rules]\nglobal_sample_rate=240\n[rates]\n240=touchHidlTest -c wo 0 26 1\n[monitor]\n[names]\n" | base64 | tr -d "\n")"
+        ensure_profile & recovery=$!
+        for tick in {1..75}; do [ ! -f "$RUN/recovering" ] || break; sleep .02; done
+        [ -f "$RUN/recovering" ] || exit 4
+        : > "$RUN/saving"
+        save_profile "$profile" || exit 2
+        wait "$recovery" || exit 3
+        grep -qx global_sample_rate=240 "$CONFIG" && grep -qx invalid "$CONFIG.bad"
+    ' self
+    check config-save-wins-during-recovery 0 $?
+fi
+
 printf 'PASS %s / FAIL %s\n' "$pass" "$fail"
 [ "$fail" = 0 ]

@@ -48,6 +48,8 @@ With Rust preferred, the listener temporarily falls back to Shell if it cannot l
 - Rooted with KernelSU or Magisk; a manager with WebUI support is recommended. WebUI depends on the JavaScript bridge injected by the manager (KernelSU provides `window.ksu`); Magisk alone does not provide it.
 - The Rust listener supports `arm64-v8a` only; other devices use the Shell listener automatically with the same package.
 
+A kernel lock is required: `flock` must be available from the system or the module manager BusyBox.
+
 ## Installation
 
 1. Download the package from [Releases](https://github.com/FIOIU8/ColorOSTouch/releases).

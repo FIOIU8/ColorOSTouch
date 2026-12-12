@@ -20,79 +20,40 @@ valid_package() {
     esac
 }
 limited() { timeout -k 1 4 "$@"; }
+# Never mix kernel locks with a userspace election or unlink an active lock file.
 lock_tool() {
     if command -v flock >/dev/null 2>&1; then
         flock "$@"
-    elif [ -x /data/adb/ksu/bin/busybox ]; then
-        /data/adb/ksu/bin/busybox flock "$@"
-    elif [ -x /data/adb/magisk/busybox ]; then
-        /data/adb/magisk/busybox flock "$@"
-    else
-        return 127
-    fi
-}
-lock_ready() {
-    command -v flock >/dev/null 2>&1 && return 0
-    [ -x /data/adb/ksu/bin/busybox ] || [ -x /data/adb/magisk/busybox ]
-}
-# flock when available; otherwise a ticket directory: every contender publishes
-# a complete, uniquely named entry and the smallest live ticket wins. A dead
-# winner is simply ignored, so nothing has to be reclaimed.
-lock_ticket() {
-    local raw seconds fraction
-    if IFS=' ' read -r raw ignored < /proc/uptime; then
-        seconds=${raw%%.*}; fraction=${raw#*.}
-        fraction="${fraction}00"
-        fraction=${fraction%${fraction#??}}
-        fraction=${fraction#"${fraction%%[!0]*}"}
-        [ -n "$fraction" ] || fraction=0
-    else
-        seconds=$(clock); fraction=0
-    fi
-    printf '%012d.%07d' "$((seconds * 100 + fraction))" "$$"
-}
-lock_acquire() {
-    local name=$1 fd=$2 dir ticket entry other pid start boot winner
-    if lock_ready; then
-        eval "exec $fd> \"\$RUN/$name.lock\""
-        eval "lock_tool -n 0 <&$fd"
         return
     fi
-    dir=$RUN/$name.lock.d
-    mkdir -p "$dir" || return 1
-    ticket=$(lock_ticket) || return 127
-    entry=$dir/$ticket
-    printf '%s %s %s\n' "$$" "$(proc_start "$$")" "$(boot_id)" > "$entry.tmp" || return 127
-    mv -f "$entry.tmp" "$entry" || return 127
-    # The later contender always sees an earlier entry, so at most one wins.
-    for other in $(ls "$dir" | sort); do
-        case "$other" in *.tmp) continue ;; esac
-        [ -f "$dir/$other" ] || continue
-        IFS=' ' read -r pid start boot 2>/dev/null < "$dir/$other" || continue
-        [ "$boot" = "$(boot_id)" ] && identity_matches "$pid" "$start" || continue
-        winner=$other
-        break
-    done
-    if [ "$winner" = "$ticket" ]; then
-        return 0
-    fi
-    rm -f "$entry"
-    return 1
-}
-lock_release() {
-    local name=$1 dir entry pid start boot
-    lock_ready && return 0
-    dir=$RUN/$name.lock.d
-    # set -f is active: list through ls instead of a glob.
-    for entry in $(ls "$dir" 2>/dev/null); do
-        entry=$dir/$entry
-        [ -f "$entry" ] || continue
-        IFS=' ' read -r pid start boot 2>/dev/null < "$entry" || continue
-        if [ "$pid" = "$$" ] && [ "$boot" = "$(boot_id)" ] && identity_matches "$pid" "$start"; then
-            rm -f "$entry"
+    local box
+    for box in /data/adb/ksu/bin/busybox /data/adb/magisk/busybox; do
+        if [ -x "$box" ] && "$box" --list | grep -qx flock; then
+            "$box" flock "$@"
+            return
         fi
     done
+    return 127
 }
+lock_acquire() {
+    local name=$1 fd=$2 result
+    eval "exec $fd> \"\$RUN/$name.lock\"" || return 127
+    eval "lock_tool -n 0 <&$fd"
+    result=$?
+    if [ "$result" != 0 ]; then eval "exec $fd>&-"; fi
+    return "$result"
+}
+lock_wait() {
+    local name=$1 fd=$2 limit=$3 count=0 result
+    while :; do
+        lock_acquire "$name" "$fd" && return 0
+        result=$?
+        [ "$result" != 127 ] && [ "$count" -lt "$limit" ] || return "$result"
+        sleep 0.1
+        count=$((count + 1))
+    done
+}
+lock_profile() { lock_wait config 5 20; }
 clock() { date +%s; }
 
 # stat fields after comm start at field 3. Refuse zombies and PID reuse.
@@ -169,9 +130,10 @@ init_runtime() {
 }
 lock_control() {
     init_runtime
-    lock_acquire control 9 || fail control_busy
-    lock_ready || trap 'lock_release control' EXIT
+    lock_acquire control 9
+    case $? in 0) ;; 127) fail lock_unavailable ;; *) fail control_busy ;; esac
 }
+
 wait_for_service() {
     # Wait until a worker is actually alive, not just a supervisor PID. A rapid
     # disable/enable can catch the previous supervisor while it is shutting down,
@@ -213,9 +175,9 @@ start_service() {
     # Detach from the caller's session: a manager that cleans up the boot or
     # control process group must not take the supervisor with it.
     if command -v setsid >/dev/null 2>&1; then
-        setsid "$SH" "$MODDIR/service.sh" --supervise 3>&- 9>&- </dev/null >/dev/null 2>&1 &
+        setsid "$SH" "$MODDIR/service.sh" --supervise 3>&- 5>&- 6>&- 7>&- 8>&- 9>&- </dev/null >/dev/null 2>&1 &
     else
-        nohup "$SH" "$MODDIR/service.sh" --supervise 3>&- 9>&- </dev/null >/dev/null 2>&1 &
+        nohup "$SH" "$MODDIR/service.sh" --supervise 3>&- 5>&- 6>&- 7>&- 8>&- 9>&- </dev/null >/dev/null 2>&1 &
     fi
 }
 
@@ -424,7 +386,6 @@ supervisor_cleanup() {
             "$SESSION/supervisor.error" "$SESSION/owner" "$SESSION/raw" "$SESSION/boot"
         rmdir "$SESSION" 2>/dev/null || true
     fi
-    lock_release service
     enabled || module_description disabled
 }
 

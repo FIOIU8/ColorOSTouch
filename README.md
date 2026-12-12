@@ -47,6 +47,7 @@ Rust 优先时，若监听器无法加载，或连续失败 3 次且累计失效
 - ColorOS 13+ / Android 13+。
 - 已 root，并安装 KernelSU 或 Magisk；建议使用支持 WebUI 的管理器。WebUI 依赖管理器注入的 JavaScript 接口（KernelSU 为 `window.ksu`）；仅安装 Magisk 不会自带该接口。
 - Rust 监听仅支持 `arm64-v8a`；其他设备自动使用 Shell 监听，无需更换安装包。
+- 需要系统或管理器 BusyBox 提供 `flock`。缺少该工具时模块拒绝启动，避免多个进程并发写触控 HAL。
 
 ## 安装
 
