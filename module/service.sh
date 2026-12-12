@@ -72,7 +72,7 @@ proc_stopped() {
     set -- ${stat##*) }
     case "$1" in T|t) return 0 ;; *) return 1 ;; esac
 }
-boot_id() { IFS= read -r boot < /proc/sys/kernel/random/boot_id && printf '%s\n' "$boot"; }
+boot_id() { IFS= read -r boot 2>/dev/null < /proc/sys/kernel/random/boot_id && printf '%s\n' "$boot"; }
 identity_matches() { [ -n "$2" ] && [ "$(proc_start "$1")" = "$2" ]; }
 read_owner() {
     IFS=' ' read -r owner_pid owner_start owner_boot session_name 2>/dev/null < "$RUN/owner" || return 1
@@ -135,21 +135,17 @@ lock_control() {
 }
 
 wait_for_service() {
-    # Wait until a worker is actually alive, not just a supervisor PID. A rapid
-    # disable/enable can catch the previous supervisor while it is shutting down,
-    # so retry the start after it disappears.
-    local tick=0 pid start state
-    while [ "$tick" -lt 48 ]; do
+    local tick=0 pid start ready
+    while [ "$tick" -lt 112 ]; do
         if [ ! -f "$RUN/stopping" ] && read_owner && [ -r "$SESSION/status" ]; then
-            pid= start= state=
+            pid= start= ready=
             while IFS='=' read -r key value; do
-                case "$key" in pid) pid=$value ;; start) start=$value ;; state) state=$value ;; esac
+                case "$key" in pid) pid=$value ;; start) start=$value ;; ready) ready=$value ;; esac
             done < "$SESSION/status"
-            [ "$state" != stopping ] && identity_matches "$pid" "$start" && return 0
+            if [ "$ready" = 1 ] && identity_matches "$pid" "$start" && ! proc_stopped "$pid" &&
+                { [ "$pid" != "${1:-}" ] || [ "$start" != "${2:-}" ]; }; then return 0; fi
         fi
-        case "$tick" in
-            4|12|20|28|36|44) start_service ;;
-        esac
+        case "$tick" in 4|16|32|48|64|80|96) start_service ;; esac
         sleep 0.25
         tick=$((tick + 1))
     done
@@ -161,12 +157,25 @@ send_control() {
     timeout -k 1 2 "$SH" -c 'printf "@%s\n" "$2" > "$1"' sh "$SESSION/inbox" "$1"
 }
 request_control() {
-    local attempt=0
-    while [ "$attempt" -lt 4 ] && read_owner; do
-        if send_control "$1"; then return 0; fi
-        attempt=$((attempt + 1))
-        sleep 0.1
-    done
+    local request id count=0 result
+    read_owner || return 1
+    request=$(mktemp -d "$SESSION/request.XXXXXX") || return 1
+    id=${request##*/}
+    if send_control "$1:$id"; then
+        while [ "$count" -lt 88 ]; do
+            if IFS= read -r result 2>/dev/null < "$request/result"; then
+                rm -f "$request/result"
+                rmdir "$request" 2>/dev/null || true
+                [ "$result" = ok ]
+                return
+            fi
+            [ -d "$request" ] || break
+            sleep 0.25
+            count=$((count + 1))
+        done
+    fi
+    rm -f "$request/result"
+    rmdir "$request" 2>/dev/null || true
     return 1
 }
 
@@ -206,7 +215,7 @@ show_status() {
 $state
 EOF
     fi
-    if identity_matches "$pid" "$start"; then
+    if identity_matches "$pid" "$start" && ! proc_stopped "$pid"; then
         printf '%s\n' "$state"
     else
         printf 'state=starting\n'
@@ -263,40 +272,72 @@ retire_session() {
 
 # A crashed supervisor leaves its worker and FIFOs behind. Reclaim them before a
 # new worker starts, so two processes never drive the HAL at once.
+stop_worker_pid() {
+    local pid=$1 start=$2 tick=0
+    identity_matches "$pid" "$start" || return 0
+    kill -TERM "$pid" 2>/dev/null || true
+    kill -CONT "$pid" 2>/dev/null || true
+    while identity_matches "$pid" "$start" && [ "$tick" -lt 40 ]; do
+        sleep 0.25
+        tick=$((tick + 1))
+    done
+    if identity_matches "$pid" "$start" && ! proc_stopped "$pid"; then
+        kill -KILL "$pid" 2>/dev/null || true
+        tick=0
+        while identity_matches "$pid" "$start" && [ "$tick" -lt 4 ]; do
+            sleep 0.25
+            tick=$((tick + 1))
+        done
+    fi
+    ! identity_matches "$pid" "$start"
+}
+
 takeover_sessions() {
-    local dir pid start key value tick glob=0 dir_boot current_boot
-    current_boot=$(boot_id)
+    local dir pid start key value glob=0 dir_boot current_boot result=0
+    current_boot=$(boot_id) || return 1
     case $- in *f*) glob=1 ;; esac
     set +f
     for dir in "$RUN"/session.*; do
         [ -d "$dir" ] || continue
         dir_boot=
         IFS= read -r dir_boot 2>/dev/null < "$dir/boot" || dir_boot=
-        # Anything created before this boot is dead by definition. Remove it
-        # without trusting boot-relative start times against new PIDs.
-        if [ -n "$current_boot" ] && [ -n "$dir_boot" ] && [ "$dir_boot" != "$current_boot" ]; then
-            rm -rf "$dir"
-            continue
+        # Never act on a PID recorded on a different boot.
+        if [ -n "$current_boot" ] && [ "$dir_boot" = "$current_boot" ]; then
+            pid= start=
+            if [ -r "$dir/worker" ]; then
+                IFS=' ' read -r pid start < "$dir/worker"
+            elif [ -r "$dir/status" ]; then
+                # A session from the previous module version has no worker file.
+                while IFS='=' read -r key value; do
+                    case "$key" in pid) pid=$value ;; start) start=$value ;; esac
+                done < "$dir/status"
+            fi
+            if ! stop_worker_pid "$pid" "$start"; then result=1; continue; fi
+            retire_session "$dir"
         fi
-        pid= start=
-        if [ -r "$dir/status" ]; then
-            while IFS='=' read -r key value; do
-                case "$key" in pid) pid=$value ;; start) start=$value ;; esac
-            done < "$dir/status"
-        fi
-        if identity_matches "$pid" "$start"; then
-            kill -TERM "$pid" 2>/dev/null || true
-            tick=0
-            while [ "$tick" -lt 20 ] && identity_matches "$pid" "$start"; do
-                sleep 0.1
-                tick=$((tick + 1))
-            done
-            if identity_matches "$pid" "$start"; then kill -KILL "$pid" 2>/dev/null || true; fi
-        fi
-        retire_session "$dir"
         rm -rf "$dir"
     done
     [ "$glob" = 0 ] || set -f
+    return "$result"
+}
+
+# A FIFO heartbeat does not write to storage. Count time since the last tick
+# rather than treating an alive PID (or a stale status snapshot) as healthy.
+watch_worker() {
+    local beat last=$SECONDS
+    while identity_matches "$supervisor_worker" "$supervisor_worker_start"; do
+        if proc_stopped "$supervisor_worker" || [ "$((SECONDS - last))" -ge 40 ]; then
+            log_message 'error=worker_unresponsive'
+            printf 'error=worker_unresponsive\n' > "$SESSION/supervisor.error"
+            : > "$SESSION/restart"
+            stop_worker_pid "$supervisor_worker" "$supervisor_worker_start" || sleep 5
+            continue
+        fi
+        if IFS= read -r -t 2 -u7 beat && [ "$beat" = "$supervisor_worker:$supervisor_worker_start" ]; then
+            last=$SECONDS
+        fi
+    done
+    wait "$supervisor_worker"
 }
 
 supervise() {
@@ -315,7 +356,10 @@ supervise() {
     printf '%s\n' -1000 > /proc/self/oom_score_adj 2>/dev/null ||
         printf '%s\n' -900 > /proc/self/oom_score_adj 2>/dev/null || true
     rm -f "$RUN/boot.error" "$RUN/stop.status"
-    takeover_sessions
+    if ! takeover_sessions; then
+        printf 'error=worker_unresponsive\n' > "$RUN/boot.error"
+        return 1
+    fi
     if ! enabled; then
         read_owner || rm -f "$RUN/owner"
         module_description disabled
@@ -325,7 +369,8 @@ supervise() {
     trap 'exit 0' HUP INT TERM
     supervisor_worker=
     printf '%s\n' "$(boot_id)" > "$SESSION/boot" || return 1
-    mkfifo "$SESSION/inbox" || return 1
+    mkfifo "$SESSION/inbox" "$SESSION/heartbeat" || return 1
+    exec 7<> "$SESSION/heartbeat"
     printf '%s %s %s %s\n' "$$" "$(proc_start "$$")" "$(boot_id)" "${SESSION##*/}" > "$SESSION/owner"
     mv -f "$SESSION/owner" "$RUN/owner" || return 1
     if ! ensure_profile; then
@@ -338,10 +383,12 @@ supervise() {
         started=$(clock)
         "$SH" "$MODDIR/service.sh" --worker "$SESSION" 8>&- &
         supervisor_worker=$!
-        wait "$supervisor_worker"
+        supervisor_worker_start=$(proc_start "$supervisor_worker")
+        watch_worker
         result=$?
         supervisor_worker=
         retire_listener
+        rm -f "$SESSION/restart" "$SESSION/worker" "$SESSION/status"
         enabled || break
         if [ "$result" = 75 ]; then
             # A requested restart or handoff is not an error.
@@ -367,12 +414,10 @@ supervisor_cleanup() {
     [ -z "${SESSION:-}" ] || : > "$RUN/stopping"
     [ -z "${supervisor_sleep:-}" ] || kill "$supervisor_sleep" 2>/dev/null || true
     if [ -n "${supervisor_worker:-}" ]; then
-        kill -TERM "$supervisor_worker" 2>/dev/null || true
-        for tick in 1 2 3 4 5 6 7 8; do
-            proc_start "$supervisor_worker" >/dev/null || break
-            sleep 1
-        done
-        if proc_start "$supervisor_worker" >/dev/null; then kill -KILL "$supervisor_worker" 2>/dev/null || true; fi
+        if ! stop_worker_pid "$supervisor_worker" "${supervisor_worker_start:-}"; then
+            # Leave the identity for takeover; it must not start a second writer.
+            return 1
+        fi
     fi
     if [ -n "${SESSION:-}" ]; then
         local owner_pid owner_start owner_boot
@@ -382,11 +427,26 @@ supervisor_cleanup() {
             rm -f "$RUN/owner"
         fi
         retire_listener
-        rm -f "$SESSION/inbox" "$SESSION/status" "$SESSION/status.tmp" \
-            "$SESSION/supervisor.error" "$SESSION/owner" "$SESSION/raw" "$SESSION/boot"
-        rmdir "$SESSION" 2>/dev/null || true
+        rm -rf "$SESSION"
     fi
     enabled || module_description disabled
+}
+
+restore_if_needed() {
+    local needed=$1 result SESSION=$RUN target applied= last_command= error= foreground= global_rate mappings names
+    if IFS= read -r result 2>/dev/null < "$RUN/stop.status"; then
+        case "$result" in restored=1) return 0 ;; error=restore_failed) needed=1 ;; esac
+    fi
+    [ "$needed" = 1 ] || return 0
+    if load_profile; then
+        target=$global_rate
+        if apply_target force; then
+            printf 'restored=1\n' > "$RUN/stop.status"
+            return 0
+        fi
+    fi
+    printf 'error=restore_failed\n' > "$RUN/stop.status"
+    return 1
 }
 
 case "${1:-}" in
@@ -418,84 +478,51 @@ case "${1:-}" in
         # switch state when the wait gave up.
         if ! wait_for_service; then
             set_enabled "$previous_enabled" || true
+            if [ "$previous_enabled" = 0 ] && read_owner; then send_control stop || true; fi
             fail enable_failed
         fi
         ;;
     disable)
         lock_control
-        set_enabled 0 || fail disable_failed
-        # An orphan worker notices the flag within one probe cycle. If a
-        # supervisor is reachable, stop it through the inbox first.
-        if read_owner; then
-            if ! send_control stop; then
-                identity_matches "$owner_pid" "$owner_start" && kill -TERM "$owner_pid" 2>/dev/null || true
-            fi
-        else
-            log_message "error=disable_owner_missing"
+        was_enabled=0
+        if enabled || [ -f "$RUN/restore.pending" ] || read_owner; then
+            was_enabled=1
+            : > "$RUN/restore.pending" || fail disable_failed
         fi
-        # A SIGSTOPped worker cannot see the flag or @stop. Resume what we can,
-        # bound the wait, and report failure instead of claiming success while
-        # the tree is still alive.
+        set_enabled 0 || fail disable_failed
+        if read_owner; then send_control stop || true; fi
+        # Holding the service lock proves a supervisor is not still cleaning up.
         tick=0
-        while [ "$tick" -lt 60 ] && read_owner; do
-            kill -CONT "$owner_pid" 2>/dev/null || true
-            disable_pid= disable_start=
-            if [ -r "$SESSION/status" ]; then
-                while IFS='=' read -r key value; do
-                    case "$key" in pid) disable_pid=$value ;; start) disable_start=$value ;; esac
-                done < "$SESSION/status"
-                identity_matches "$disable_pid" "$disable_start" && kill -CONT "$disable_pid" 2>/dev/null || true
+        while ! lock_acquire service 8; do
+            [ "$tick" -lt 64 ] || fail disable_pending
+            if read_owner; then
+                kill -CONT "$owner_pid" 2>/dev/null || true
+                if IFS=' ' read -r disable_pid disable_start 2>/dev/null < "$SESSION/worker" &&
+                    identity_matches "$disable_pid" "$disable_start"; then kill -CONT "$disable_pid" 2>/dev/null || true; fi
+                if [ "$tick" -ge 20 ]; then kill -TERM "$owner_pid" 2>/dev/null || true; fi
             fi
-            [ "$tick" -lt 20 ] || kill -TERM "$owner_pid" 2>/dev/null || true
             sleep 0.25
             tick=$((tick + 1))
         done
-        read_owner && fail disable_pending
+        takeover_sessions || fail disable_pending
+        rm -f "$RUN/owner" "$RUN/stopping"
+        restore_if_needed "$was_enabled" || fail restore_failed
+        rm -f "$RUN/restore.pending"
+        exit 0
         ;;
     restart)
         lock_control
         enabled || fail disabled
         restart_pid= restart_start=
-        if read_owner && [ -r "$SESSION/status" ]; then
-            while IFS='=' read -r key value; do
-                case "$key" in pid) restart_pid=$value ;; start) restart_start=$value ;; esac
-            done < "$SESSION/status"
-        fi
-        if identity_matches "$restart_pid" "$restart_start"; then
-            : > "$SESSION/restart"
+        if read_owner && IFS=' ' read -r restart_pid restart_start 2>/dev/null < "$SESSION/worker" &&
+            identity_matches "$restart_pid" "$restart_start"; then
+            : > "$SESSION/restart" || fail restart_failed
             kill -TERM "$restart_pid" 2>/dev/null || true
-            tick=0
-            while [ "$tick" -lt 32 ]; do
-                sleep 0.25
-                tick=$((tick + 1))
-                [ -r "$SESSION/status" ] || continue
-                restart_new= restart_new_start=
-                while IFS='=' read -r key value; do
-                    case "$key" in pid) restart_new=$value ;; start) restart_new_start=$value ;; esac
-                done < "$SESSION/status"
-                if identity_matches "$restart_new" "$restart_new_start" &&
-                    [ "$restart_new" != "$restart_pid" ]; then
-                    exit 0
-                fi
-            done
-            fail restart_failed
+            kill -CONT "$restart_pid" 2>/dev/null || true
+        elif read_owner; then
+            kill -TERM "$owner_pid" 2>/dev/null || true
         fi
-        # No verifiable worker: replace the whole tree.
-        restart_owner= restart_owner_start=
-        if read_owner; then
-            restart_owner=$owner_pid
-            restart_owner_start=$owner_start
-            kill -TERM "$restart_owner" 2>/dev/null || true
-            tick=0
-            # Cleanup can block on a slow HAL restore; wait for this exact
-            # supervisor, not just for any owner file to disappear.
-            while identity_matches "$restart_owner" "$restart_owner_start" && [ "$tick" -lt 150 ]; do
-                sleep 0.1
-                tick=$((tick + 1))
-            done
-        fi
-        start_service
-        wait_for_service || fail restart_failed
+        wait_for_service "$restart_pid" "$restart_start" || fail restart_failed
         ;;
     diag)
         [ -d "$RUN" ] || { printf 'runtime=missing\n'; exit 0; }
@@ -531,12 +558,24 @@ case "${1:-}" in
     save)
         lock_control
         save_profile "${2:-}" || fail config_invalid
-        if enabled; then request_control reload || start_service; fi
+        if enabled; then
+            if read_owner; then
+                request_control reload || fail saved_not_applied
+            else
+                start_service
+                wait_for_service || fail saved_not_applied
+            fi
+        fi
         ;;
     resync)
         lock_control
         enabled || fail disabled
-        request_control resync || { start_service; }
+        if read_owner; then
+            request_control resync || fail resync_failed
+        else
+            start_service
+            wait_for_service || fail resync_failed
+        fi
         ;;
     ''|boot)
         # KernelSU and Magisk boot hooks can fire before Android's services are ready.

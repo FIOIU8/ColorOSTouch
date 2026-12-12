@@ -1,4 +1,4 @@
-use super::{classify, stamp_of, Event, Merger};
+use super::{classify, stamp_of, Merger};
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
@@ -60,7 +60,7 @@ fn process_stopped(pid: u32) -> bool {
     matches!(rest.split_whitespace().next(), Some("T" | "t"))
 }
 
-/// The worker records the wrapper shell as the listener identity. If that shell
+/// The worker records the shell before it execs this listener. If the worker
 /// dies, ask the kernel to terminate this process too, so no orphan keeps
 /// writing events into the session.
 fn adopt_parent_exit() {
@@ -71,9 +71,9 @@ fn adopt_parent_exit() {
     }
 }
 
-fn report(kind: &str) {
+fn report(prefix: &str, kind: &str) {
     let mut out = io::stdout().lock();
-    let _ = writeln!(out, "@native-error:{kind}");
+    let _ = writeln!(out, "{prefix}@native-error:{kind}");
     let _ = out.flush();
 }
 
@@ -102,10 +102,12 @@ fn spawn_logcat(shell: &OsStr, script: &OsStr, session: &OsStr) -> io::Result<Ch
 pub fn listen() -> io::Result<()> {
     adopt_parent_exit();
     // `panic = "abort"` still runs the hook before aborting.
-    std::panic::set_hook(Box::new(|_| report("panic")));
+    let prefix = std::env::var("COLOROS_EVENT_PREFIX").unwrap_or_default();
+    let panic_prefix = prefix.clone();
+    std::panic::set_hook(Box::new(move |_| report(&panic_prefix, "panic")));
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let [shell, script, session] = arguments.as_slice() else {
-        report("args");
+        report(&prefix, "args");
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Expected shell, script, session",
@@ -117,12 +119,12 @@ pub fn listen() -> io::Result<()> {
     let mut child = match spawn_logcat(shell, script, session) {
         Ok(child) => child,
         Err(error) => {
-            report("spawn");
+            report(&prefix, "spawn");
             return Err(error);
         }
     };
     let Some(reader) = child.stdout.take() else {
-        report("stdout");
+        report(&prefix, "stdout");
         let _ = child.kill();
         let _ = child.wait();
         return Err(io::Error::other("native listener started without a pipe"));
@@ -130,7 +132,14 @@ pub fn listen() -> io::Result<()> {
     let result = {
         let child_pid = child.id();
         let mut alive = || !matches!(child.try_wait(), Ok(Some(_))) && !process_stopped(child_pid);
-        forward(reader, io::stdout().lock(), cutoff, &mut alive)
+        forward(
+            reader,
+            io::stdout().lock(),
+            cutoff,
+            &prefix,
+            HEALTH_INTERVAL,
+            &mut alive,
+        )
     };
     let _ = child.kill();
     let _ = child.wait();
@@ -141,7 +150,14 @@ pub fn listen() -> io::Result<()> {
     }
 }
 
-fn forward<R, W, F>(reader: R, mut out: W, mut cutoff: Duration, mut alive: F) -> io::Result<()>
+fn forward<R, W, F>(
+    reader: R,
+    mut out: W,
+    mut cutoff: Duration,
+    prefix: &str,
+    health_interval: Duration,
+    mut alive: F,
+) -> io::Result<()>
 where
     R: Read + AsRawFd,
     W: Write,
@@ -154,44 +170,32 @@ where
     let mut last_stamp: Option<Duration> = None;
     let mut dropped_stamp: Option<Duration> = None;
     let mut overflow_reported = false;
-    let mut next_health = Instant::now() + HEALTH_INTERVAL;
-    writeln!(out, "@ready")?;
+    let mut next_health = Instant::now() + health_interval;
+    writeln!(out, "{prefix}@ready")?;
     out.flush()?;
     loop {
-        // Only a pending merge window needs a timeout. Otherwise block in read.
-        if merger.is_pending() {
-            let timeout = merger
-                .timeout(Instant::now())
-                .unwrap_or(Duration::ZERO)
-                .as_nanos()
-                .div_ceil(1_000_000) as i32;
-            match wait_readable(reader.as_raw_fd(), timeout) {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-                Ok(false) => {
-                    if let Some(event) = merger.flush() {
-                        Event::write_to(&event, &mut out)?;
-                        out.flush()?;
-                    }
-                    continue;
-                }
-                Ok(true) => {}
+        let now = Instant::now();
+        if now >= next_health {
+            if !alive() {
+                return Ok(());
             }
-        } else if Instant::now() >= next_health {
-            // One non-blocking poll per minute keeps the idle path at a single
-            // read syscall while still noticing a logcat that stopped.
-            match wait_readable(reader.as_raw_fd(), 0) {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-                Ok(false) => {
-                    next_health = Instant::now() + HEALTH_INTERVAL;
-                    if !alive() {
-                        return Ok(());
-                    }
-                    continue;
-                }
-                Ok(true) => next_health = Instant::now() + HEALTH_INTERVAL,
-            }
+            next_health = now + health_interval;
+        }
+        if let Some(event) = merger.take_expired(now) {
+            event.write_to(&mut out, prefix)?;
+            out.flush()?;
+        }
+        let until_health = next_health.saturating_duration_since(now);
+        let wait = merger
+            .timeout(now)
+            .unwrap_or(until_health)
+            .min(until_health);
+        let timeout = wait.as_nanos().div_ceil(1_000_000) as i32;
+        match wait_readable(reader.as_raw_fd(), timeout) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+            Ok(false) => continue,
+            Ok(true) => {}
         }
         let count = loop {
             match reader.read(&mut chunk) {
@@ -203,7 +207,7 @@ where
         if count == 0 {
             // Match the shell reader: keep the last event before reporting EOF.
             if let Some(event) = merger.flush() {
-                Event::write_to(&event, &mut out)?;
+                event.write_to(&mut out, prefix)?;
                 out.flush()?;
             }
             return Ok(());
@@ -220,7 +224,7 @@ where
             // the partial buffer never exceeds the limit.
             if line.len() > MAX_PENDING && !overflow_reported {
                 overflow_reported = true;
-                writeln!(out, "@native-error:line_too_long")?;
+                writeln!(out, "{prefix}@native-error:line_too_long")?;
                 out.flush()?;
             }
             let Ok(line) = std::str::from_utf8(&line[..line.len() - 1]) else {
@@ -261,12 +265,12 @@ where
             };
             let now = Instant::now();
             if let Some(previous) = merger.take_expired(now) {
-                Event::write_to(&previous, &mut out)?;
+                previous.write_to(&mut out, prefix)?;
                 out.flush()?;
             }
             // Convert transient logcat slices into owned storage before retaining them.
             if let Some(event) = merger.push(event.into_owned(), now) {
-                Event::write_to(&event, &mut out)?;
+                event.write_to(&mut out, prefix)?;
                 out.flush()?;
             }
         }
@@ -276,7 +280,7 @@ where
             incoming.clear();
             if !overflow_reported {
                 overflow_reported = true;
-                writeln!(out, "@native-error:line_too_long")?;
+                writeln!(out, "{prefix}@native-error:line_too_long")?;
                 out.flush()?;
             }
         }
@@ -328,7 +332,7 @@ mod tests {
         let sink = Collector::default();
         let handle = {
             let sink = sink.clone();
-            thread::spawn(move || forward(reader, sink, cutoff, || true))
+            thread::spawn(move || forward(reader, sink, cutoff, "", HEALTH_INTERVAL, || true))
         };
         (writer, sink, handle)
     }
@@ -339,6 +343,22 @@ mod tests {
 
     const APP_ONE: &[u8] = b"12.200 1 1 I wm_set_resumed_activity: [0,one.app/.Main,resume]\n";
     const APP_TWO: &[u8] = b"12.300 1 1 I wm_set_resumed_activity: [0,two.app/.Main,resume]\n";
+
+    #[test]
+    fn idle_pipe_wakes_for_health_check_and_tags_ready() {
+        let (_writer, reader) = UnixStream::pair().unwrap();
+        let mut output = Vec::new();
+        forward(
+            reader,
+            &mut output,
+            Duration::ZERO,
+            "L1.2 ",
+            Duration::from_millis(10),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(output, b"L1.2 @ready\n");
+    }
 
     #[test]
     fn lone_app_waits_for_merge_window() {

@@ -90,7 +90,7 @@ if [ "${TOUCH_TEST_RUST_FAIL:-0}" = 1 ] || [ "${TOUCH_TEST_RUST_BROKEN:-0}" = 1 
     export COLOROS_RUST_SKIP_ELF=1
     cat > module/bin/touch-listener <<'SH'
 #!/system/bin/sh
-printf '@native-error:spawn\n'
+printf '%s@native-error:spawn\n' "$COLOROS_EVENT_PREFIX"
 exit 1
 SH
     chmod 0755 module/bin/touch-listener
@@ -112,22 +112,15 @@ if [ "${TOUCH_TEST_RUST_FALLBACK:-0}" = 1 ]; then
 fi
 ctl enable
 ctl enable
-if [ "${TOUCH_TEST_RUST_FAIL:-0}" = 1 ]; then
-    expect backend=rust
-    expect backend_error=rust_unstable
-    ctl disable
-    expect enabled=0
-    tap 'Repeated native startup failures stay on Rust'
-    exit 0
-fi
-if [ "${TOUCH_TEST_RUST_BROKEN:-0}" = 1 ]; then
-    expect backend_error=rust_start_failed
+if [ "${TOUCH_TEST_RUST_FAIL:-0}" = 1 ] || [ "${TOUCH_TEST_RUST_BROKEN:-0}" = 1 ]; then
+    expect backend=shell
+    expect backend_error=rust_failed
+    expect fallback=1
+    expect ready=1
     grep -F 'native_error=spawn' runtime/touch.log >/dev/null || fail native_error_log
-    expect backend=rust
-    expect backend_error=rust_unstable
     ctl disable
     expect enabled=0
-    tap 'Native startup failure stays on Rust and reports the reason'
+    tap 'Persistent cold-start native failure falls back to Shell before enable returns'
     exit 0
 fi
 expect state=running
@@ -142,6 +135,7 @@ if [ "${TOUCH_TEST_ORPHAN:-0}" = 1 ]; then
     old_native=$(native_pids | head -n 1)
     [ -n "$old_native" ] || fail native_missing
     IFS=' ' read -r wrapper token < "runtime/$session/listener"
+    [ "$wrapper" = "$old_native" ] || fail native_pid_not_tracked
     kill -KILL "$wrapper"
     ctl resync >/dev/null 2>&1 || true
     n=0
@@ -155,7 +149,7 @@ if [ "${TOUCH_TEST_ORPHAN:-0}" = 1 ]; then
     expect "pid=$pid"
     ctl disable
     expect enabled=0
-    tap 'Native listener exits with its wrapper and restarts as one process'
+    tap 'Native listener retains the tracked PID and restarts as one process'
     exit 0
 fi
 printf 'com.tencent.tmgp.sgame\n' > foreground
@@ -278,6 +272,25 @@ newer=$(ctl status | sed -n 's/^pid=//p')
 pid=$newer
 tap 'Restart replaces the worker without changing the rate'
 IFS=' ' read -r owner owner_token boot session < runtime/owner
+IFS=' ' read -r worker worker_start < "runtime/$session/worker"
+printf 'L%s.%s.0 @lost\n' "$worker" "$worker_start" > "runtime/$session/inbox"
+ctl resync
+expect "pid=$pid"
+expect ready=1
+tap 'Stale listener records cannot block a control acknowledgment'
+
+kill -STOP "$pid"
+n=0
+while [ "$n" -lt 75 ]; do
+    newer=$(ctl status | sed -n 's/^pid=//p')
+    if [ -n "$newer" ] && [ "$newer" != "$pid" ]; then break; fi
+    sleep .15; n=$((n + 1))
+done
+[ -n "$newer" ] && [ "$newer" != "$pid" ] || fail stopped_worker_not_rebuilt
+expect ready=1
+pid=$newer
+tap 'The supervisor replaces a SIGSTOPped worker'
+IFS=' ' read -r owner owner_token boot session < runtime/owner
 IFS=' ' read -r logger token < "runtime/$session/logger"
 kill -KILL "$logger"
 expect state=running
@@ -298,6 +311,8 @@ done
 expect "pid=$pid"
 ctl disable
 expect enabled=0
+expect restored=1
+ctl disable # repeated disable is successful and does not need a running owner
 n=0
 while [ -f runtime/owner ] && [ "$n" -lt 60 ]; do sleep .15; n=$((n + 1)); done
 [ ! -f runtime/owner ] || fail shutdown_owner

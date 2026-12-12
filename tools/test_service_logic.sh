@@ -86,7 +86,7 @@ lock_case() {
 }
 lock_case
 
-# 3. wait_for_service: running accepted, stopping and the marker rejected.
+# 3. wait_for_service: ready accepted, starting, old worker and stopping rejected.
 wait_case() { # state marker
     COLOROS_RUNTIME_DIR=$work/wait bash -c '
         eval "$(cat "$PREFIX")"
@@ -98,15 +98,17 @@ wait_case() { # state marker
         start_service() { :; }
         start=$(proc_start $$)
         printf "%s %s testboot session.test\n" "$$" "$start" > "$RUN/owner"
-        printf "pid=%s\nstart=%s\nstate=%s\n" "$$" "$start" "$1" > "$SESSION/status"
+        printf "pid=%s\nstart=%s\nstate=%s\nready=%s\n" "$$" "$start" "$1" "$3" > "$SESSION/status"
         [ "$2" != marker ] || : > "$RUN/stopping"
-        wait_for_service
-    ' self "$1" "$2"
+        if [ "$2" = old ]; then wait_for_service "$$" "$start"; else wait_for_service; fi
+    ' self "$1" "$2" "$3"
 }
 mkdir -p "$work/wait"
-wait_case running no-marker; check wait-running 0 $?
-wait_case stopping no-marker; check wait-stopping 1 $?
-wait_case running marker; check wait-marker 1 $?
+wait_case running no-marker 1; check wait-running 0 $?
+wait_case starting no-marker 0; check wait-not-ready 1 $?
+wait_case running old 1; check wait-old-worker 1 $?
+wait_case stopping no-marker 0; check wait-stopping 1 $?
+wait_case running marker 1; check wait-marker 1 $?
 
 # 4. Shell listener: live line accepted, one replay dropped, clock rollback re-based.
 listener_case() {
@@ -126,22 +128,23 @@ case "${FIXTURE_MODE:-live}" in
 esac
 SH
     chmod 0755 "$mock/logcat"
-    PATH=$mock:$PATH FIXTURE_MODE=$1 COLOROS_RUNTIME_DIR=$work/listener \
+    mkdir -p "$work/listener"
+    PATH=$mock:$PATH FIXTURE_MODE=$1 COLOROS_EVENT_PREFIX="L42.3.1 " COLOROS_RUNTIME_DIR=$work/listener \
     COLOROS_SHELL=$(command -v bash) bash -c '
         eval "$(cat "$PREFIX")"
-        SESSION=$(mktemp -d)
+        SESSION=$(mktemp -d "$RUN/session.XXXXXX")
         shell_listener > "$1"
         exec 4<&-
         exit 0
     ' self "$work/listener.out"
 }
 listener_case live
-check listener-live yes "$(grep -qx '@app:one.app' "$work/listener.out" && echo yes || echo no)"
+check listener-live yes "$(grep -qx 'L42.3.1 @app:one.app' "$work/listener.out" && echo yes || echo no)"
 listener_case replay
-check listener-replay-old no "$(grep -qx '@app:one.app' "$work/listener.out" && echo yes || echo no)"
-check listener-replay-live yes "$(grep -qx '@app:two.app' "$work/listener.out" && echo yes || echo no)"
+check listener-replay-old no "$(grep -qx 'L42.3.1 @app:one.app' "$work/listener.out" && echo yes || echo no)"
+check listener-replay-live yes "$(grep -qx 'L42.3.1 @app:two.app' "$work/listener.out" && echo yes || echo no)"
 listener_case rollback
-check listener-rollback yes "$(grep -qx '@app:two.app' "$work/listener.out" && echo yes || echo no)"
+check listener-rollback yes "$(grep -qx 'L42.3.1 @app:two.app' "$work/listener.out" && echo yes || echo no)"
 
 # 5. Global-rate floor: unknown foreground, screen-off, and stop all push the global rate.
 floor_case() {
@@ -188,13 +191,13 @@ log_case() {
     LOGFILE=$work/touch.log bash -c '
         eval "$(cat "$PREFIX")"
         log_message() { printf "%s\n" "$*" >> "$LOGFILE"; }
-        limited() { return 0; }
+        run_hal() { return 0; }
         names="com.game=游戏
 "
         mappings="125=cmd125
 360=cmd360
 "
-        global_rate=125 last_command= applied=
+        global_rate=125 last_command= applied= error=
         target=360 foreground=com.game
         apply_target || exit 11
         grep -qx "rate=360 foreground=com.game name=游戏" "$LOGFILE" || exit 12
@@ -226,6 +229,65 @@ if [ -f "$repo/native/target/aarch64-linux-android/release/touch-listener" ] &&
 else
     echo 'skip rust-verify checks (test binaries not built)'
 fi
+# Listener messages are accepted only from the intended worker and generation.
+run_prefix '
+    worker_start=9 listener_generation=2
+    record="L$$.9.1 @lost"; ! accept_worker_record || exit 10
+    record="L$$.8.2 @ready"; ! accept_worker_record || exit 11
+    record="L$$.9.2 @ready"; accept_worker_record && [ "$record" = @ready ] || exit 12
+    record=@reload:request.ABC; accept_worker_record || exit 13
+    record=@lost; ! accept_worker_record
+'
+check listener-generation 0 $?
+
+run_prefix '
+    configured_backend=rust fallback=0 backend_error= rust_retry_at=0
+    log_message() { :; }
+    rust_verify() { echo ok; }
+    configure_initial_backend
+    [ "$preferred:$backend:$fallback" = rust:rust:0 ] || exit 2
+    rust_verify() { echo elf_invalid; }
+    configure_initial_backend
+    [ "$preferred:$backend:$fallback:$backend_error" = rust:shell:1:rust_elf_invalid ]
+'
+check backend-cold-start 0 $?
+
+run_prefix '
+    run_hal() { hardware=$2; [ "$hardware" != app ]; }
+    log_message() { :; }
+    mappings="125=mock default
+360=mock app"
+    names= foreground= applied= last_command= error= target=125
+    apply_target && [ "$hardware:$applied" = default:125 ] || exit 2
+    target=360; ! apply_target && [ -z "$last_command$applied" ] || exit 3
+    target=125; apply_target && [ "$hardware:$applied" = default:125 ] || exit 4
+    hardware=unknown; apply_target force && [ "$hardware:$applied" = default:125 ]
+'
+check hal-partial-failure-and-force-restore 0 $?
+
+export CONTROL_DISPATCH=$(sed -n '/^case "${1:-}" in/,$p' "$repo/module/service.sh")
+COLOROS_RUNTIME_DIR=$work/stop bash -c '
+    eval "$(cat "$PREFIX")"
+    lock_control() { :; }; lock_acquire() { return 0; }; set_enabled() { :; }
+    enabled() { return 1; }; read_owner() { return 1; }; boot_id() { echo testboot; }
+    mkdir -p "$RUN"
+    set -- disable
+    eval "$CONTROL_DISPATCH"
+' self
+check disable-idempotent-exit-code 0 $?
+
+COLOROS_RUNTIME_DIR=$work/control bash -c '
+    eval "$(cat "$PREFIX")"
+    SESSION=$RUN/session.test; mkdir -p "$SESSION"
+    read_owner() { return 0; }
+    send_control() { printf "%s\n" "$outcome" > "$SESSION/${1#*:}/result"; }
+    outcome=ok; request_control reload || exit 2
+    outcome=failed; ! request_control reload || exit 3
+    send_control() { return 0; }; sleep() { :; }
+    ! request_control resync
+' self
+check request-ack-and-timeout 0 $?
+
 if command -v flock >/dev/null 2>&1; then
     COLOROS_RUNTIME_DIR=$work/config-run CONFIG_TEST=$work/config-test bash -c '
         eval "$(cat "$PREFIX")"
