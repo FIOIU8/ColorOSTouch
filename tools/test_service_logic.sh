@@ -265,6 +265,25 @@ run_prefix '
 '
 check hal-partial-failure-and-force-restore 0 $?
 
+run_prefix '
+    limited() { printf "%s\n" "  KeyguardServiceDelegate" "    showing=$visible"; }
+    visible=true; [ "$(keyguard_snapshot)" = locked ] || exit 2
+    visible=false; [ "$(keyguard_snapshot)" = unlocked ] || exit 3
+    visible=unexpected; ! keyguard_snapshot || exit 4
+    keyguard_snapshot() { echo locked; }
+    foreground_snapshot() { echo com.game; }
+    apply_target() { applied=$target; }
+    monotonic_cs() { uptime=200; }
+    global_rate=125 error= foreground=com.game target=360
+    sync_foreground
+    [ "$keyguard:$foreground:$applied" = locked::125 ] || exit 5
+    screen_snapshot() { echo asleep; }
+    seen_awake=1 seen_asleep=1 screen=awake
+    sync_screen
+    [ "$screen:$applied" = asleep:125 ] && [ "$next_power" -gt "$SECONDS" ] && [ "$next_focus" = 0 ]
+'
+check keyguard-and-missed-wake-fallback 0 $?
+
 export CONTROL_DISPATCH=$(sed -n '/^case "${1:-}" in/,$p' "$repo/module/service.sh")
 COLOROS_RUNTIME_DIR=$work/stop bash -c '
     eval "$(cat "$PREFIX")"

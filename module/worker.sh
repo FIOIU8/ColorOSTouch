@@ -39,6 +39,26 @@ screen_snapshot() {
     '
 }
 
+keyguard_snapshot() {
+    local policy
+    policy=$(limited dumpsys window policy 2>/dev/null) || return 1
+    printf '%s\n' "$policy" | LC_ALL=C awk '
+        /^[[:space:]]*KeyguardServiceDelegate[[:space:]]*:?$/ { delegate_line=NR+1; next }
+        NR==delegate_line && /^[[:space:]]*showing=(true|false)[[:space:]]*$/ {
+            v=($0 ~ /showing=true/ ? "locked" : "unlocked")
+            if (delegate && delegate!=v) conflict=1
+            delegate=v
+        }
+        /^[[:space:]]*mKeyguardShowing=(true|false)[[:space:]]*$/ {
+            if ($0 ~ /mKeyguardShowing=true/) explicit="locked"; else explicit="unlocked"
+        }
+        END {
+            if (conflict || (!delegate && !explicit)) exit 1
+            print (delegate ? delegate : explicit)
+        }
+    '
+}
+
 classify_event() {
     local tag fields component package number suffix
     case "$1" in *' I '*) suffix=${1#* I } ;; *) return 1 ;; esac
@@ -254,6 +274,7 @@ start=$worker_start
 state=$state
 ready=$ready
 screen=$screen
+keyguard=$keyguard
 foreground_package=$foreground
 foreground_name=$found
 target=$target
@@ -337,10 +358,23 @@ set_foreground() {
 sync_foreground() {
     local package
     next_focus=0
-    package=$(foreground_snapshot) || package=
+    keyguard=$(keyguard_snapshot) || keyguard=unknown
+    case "$keyguard" in
+        unlocked)
+            [ "$error" != keyguard_unknown ] || error=
+            package=$(foreground_snapshot) || package=
+            set_foreground "$package"
+            ;;
+        *)
+            [ "$error" != foreground_unknown ] || error=
+            [ "$error" != keyguard_unknown ] || error=
+            foreground= target=$global_rate mode=events
+            if apply_target && [ "$keyguard" = unknown ]; then error=keyguard_unknown; fi
+            if [ "$keyguard" = locked ]; then next_focus=$((SECONDS + 60)); else next_focus=$((SECONDS + 15)); fi
+            ;;
+    esac
     monotonic_cs; last_confirm_cs=$uptime
     confirm_pending=0
-    set_foreground "$package"
 }
 
 # One trailing check per burst corrects transitional focus events without
@@ -373,6 +407,7 @@ set_screen() {
     case "$screen" in
         asleep)
             mode=paused
+            keyguard=unknown
             next_focus=0
             confirm_pending=0
             foreground=
@@ -381,8 +416,12 @@ set_screen() {
             # app rate behind and this process cannot read the HAL state.
             apply_target || true
             ;;
-        awake|unknown)
+        awake)
             if [ "$previous" != "$screen" ] || [ "${2:-}" = force ]; then sync_foreground; fi
+            ;;
+        unknown)
+            mode=recovery next_focus=0 confirm_pending=0 keyguard=unknown foreground= target=$global_rate
+            apply_target || true
             ;;
     esac
 }
@@ -392,18 +431,11 @@ sync_screen() {
     if power=$(screen_snapshot); then
         [ "$error" != power_unknown ] || error=
         set_screen "$power" "${1:-}"
-    elif [ "$screen" != asleep ]; then
-        set_screen unknown "${1:-}"
-    else
-        # Keep pausing on a temporarily unreadable power service, and retry at the low cadence.
-        if [ "$error" != apply_failed ]; then error=power_unknown; fi
-    fi
-    # A verified awake+asleep event pair means the stream can be trusted while
-    # paused; do not re-arm the 60 s power poll after resync/reload.
-    if [ "$screen" = asleep ] && [ "$seen_awake:$seen_asleep" = 1:1 ]; then
-        next_power=0
-    else
         next_power=$((SECONDS + 60))
+    else
+        if [ "$screen" != asleep ]; then set_screen unknown; fi
+        if [ "$error" != apply_failed ]; then error=power_unknown; fi
+        next_power=$((SECONDS + 15))
     fi
 }
 
@@ -545,7 +577,7 @@ accept_worker_record() {
 }
 
 worker_main() {
-    local state screen=unknown foreground= target= applied= last_command= error= backend_error= stream_error=
+    local state screen=unknown keyguard=unknown foreground= target= applied= last_command= error= backend_error= stream_error=
     local worker_start last_signature= last_description= listener_pid= listener_start= listener_generation=0 listening=0 stream_ready=0
     local backend preferred record wait_for deadline next_probe next_power next_focus next_retry
     local reader_announced listener_started control result request pending_request= rust_ever_ready=0
@@ -687,7 +719,7 @@ worker_main() {
                 pending_request=
             fi
         fi
-        # No periodic power or focus query while safely paused on a verified stream.
+        # Keep the low-frequency power poll even when the listener PID is healthy.
         wait_for=0
         for deadline in "$next_power" "$next_focus" "$next_supervisor"; do
             if [ "$deadline" -gt 0 ] && { [ "$wait_for" = 0 ] || [ "$deadline" -lt "$wait_for" ]; }; then wait_for=$deadline; fi
@@ -766,30 +798,31 @@ worker_main() {
                     [ "$error" != power_unknown ] || error=
                     set_screen "$confirmed"
                     if [ "$screen_hint" != "$confirmed" ]; then next_power=$((SECONDS + 2))
-                    elif [ "$seen_awake:$seen_asleep" = 1:1 ] && [ "$confirmed" = asleep ]; then next_power=0
+
                     else next_power=$((SECONDS + 60)); fi
                 else
+                    if [ "$screen" != asleep ]; then set_screen unknown; fi
                     next_power=$((SECONDS + 15))
-                    error=power_unknown
+                    if [ "$error" != apply_failed ]; then error=power_unknown; fi
                 fi
                 ;;
             @keyguard)
-                if [ "$screen" != asleep ]; then request_foreground; fi
+                if [ "$screen" != asleep ]; then sync_foreground; fi
                 ;;
             @app:*)
                 [ "$screen" != asleep ] || continue
-                if [ "$screen" = awake ]; then
+                if [ "$screen:$keyguard" = awake:unlocked ]; then
                     previous_foreground=$foreground
                     set_foreground "${record#@app:}"
                     if [ "$confirm_after_app" = 1 ] && [ "$previous_foreground" != "$foreground" ]; then
                         confirm_pending=0
                         schedule_confirm
                     fi
-                else
+                elif [ "$screen" = awake ]; then
                     request_foreground
                 fi
                 ;;
-            @focus|@conflict) [ "$screen" = asleep ] || request_foreground ;;
+            @focus|@conflict) [ "$screen" != awake ] || request_foreground ;;
             *) continue ;;
         esac
         worker_publish

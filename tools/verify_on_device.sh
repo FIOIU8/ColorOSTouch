@@ -24,6 +24,7 @@ cat > mock/dumpsys <<'SH'
 printf '%s\n' "$*" >> "$TOUCH_FIXTURE_DIR/queries"
 case "$1" in
   power) printf '  mWakefulness=%s\n' "$(cat "$TOUCH_FIXTURE_DIR/power")" ;;
+  window) [ "$2" = policy ] && printf '  KeyguardServiceDelegate\n    showing=%s\n' "$(cat "$TOUCH_FIXTURE_DIR/keyguard")" ;;
   activity) printf 'Display #0 (activities from top to bottom):\n  topResumedActivity=ActivityRecord{abc u0 %s/.Main t2}\n' "$(cat "$TOUCH_FIXTURE_DIR/foreground")" ;;
   *) exit 1 ;;
 esac
@@ -41,6 +42,7 @@ chmod 0755 mock/*
 mkfifo events
 exec 6<> events
 printf 'Awake\n' > power
+printf 'false\n' > keyguard
 printf 'app.lawnchair\n' > foreground
 : > touch_calls
 : > queries
@@ -240,6 +242,33 @@ printf 'Awake\n' > power
 line 'screen_toggled: 1'
 expect rate=240
 tap 'Confirmed sleep restores global, suppresses foreground queries and wake restores rule'
+printf 'true\n' > keyguard
+line 'wm_set_keyguard_shown: [0,1,0,test]'
+expect keyguard=locked
+expect rate=125
+line 'wm_set_resumed_activity: [0,com.tencent.tmgp.sgame/.Main,resume]'
+ctl resync
+expect rate=125
+printf 'false\n' > keyguard
+line 'wm_set_keyguard_shown: [0,0,0,test]'
+expect keyguard=unlocked
+expect rate=240
+tap 'An awake lock screen uses the global preset despite the previous foreground app'
+
+if [ "${TOUCH_TEST_MISSED_WAKE:-0}" = 1 ]; then
+    printf 'Asleep\n' > power
+    line 'screen_toggled: 0'
+    expect state=paused
+    printf 'Awake\n' > power # deliberately omit the wake event
+    count=0
+    while [ "$count" -lt 68 ]; do
+        [ "$(ctl status | sed -n 's/^screen=//p')" != awake ] || break
+        sleep 1; count=$((count + 1))
+    done
+    expect screen=awake
+    expect rate=240
+    tap 'Low-frequency polling recovers a lost wake event'
+fi
 pid=$(ctl status | sed -n 's/^pid=//p')
 IFS=' ' read -r owner owner_token boot session < runtime/owner
 kill -KILL "$owner"
